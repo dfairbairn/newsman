@@ -94,6 +94,7 @@ python webserver.py           # http://127.0.0.1:5000  (local only)
 python webserver.py -p 8080   # different port (or set PORT)
 python webserver.py -a        # --all-interfaces: bind 0.0.0.0 so other machines can reach it
 python webserver.py --help    # all options (--host, --summaries-db, --emails-db, --debug)
+python tools/smoke_web.py     # check the API against the DBs directly (runs on temp copies)
 ```
 
 - **Stories** — free tag/keyword/full-text search with newsletter, category, and date filters;

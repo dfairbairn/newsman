@@ -17,7 +17,7 @@ import urllib.parse
 from flask import Flask, abort, jsonify, render_template, request
 
 from storage.database import DatabaseManager, DB_PATH as EMAILS_DB_PATH
-from summaries.db import SummaryDB, DB_PATH as SUMMARIES_DB_PATH
+from summaries.db import SummaryDB, DB_PATH as SUMMARIES_DB_PATH, build_coverage, day_end, day_start
 from summaries.models import Category
 from typing import get_args
 
@@ -28,30 +28,10 @@ logger = logging.getLogger('newsletter.web')
 CATEGORIES = list(get_args(Category))
 
 
-def _run_nl_query(question: str, config):
+def _run_nl_query(question: str, config, summaries_db=None, emails_db=None):
     """Thin wrapper around the LLM query so tests can monkeypatch it without the SDK."""
     from summaries.query import run_query
-    return run_query(question, config=config)
-
-
-def _epoch(s):
-    if not s:
-        return None
-    try:
-        return int(datetime.datetime.strptime(s, '%Y-%m-%d').timestamp())
-    except ValueError:
-        return None
-
-
-def _epoch_end(s):
-    """Last second of the given calendar day (inclusive 'until' semantics; DST-safe)."""
-    if not s:
-        return None
-    try:
-        d = datetime.datetime.strptime(s, '%Y-%m-%d')
-    except ValueError:
-        return None
-    return int((d + datetime.timedelta(days=1)).timestamp()) - 1
+    return run_query(question, config=config, summaries_db=summaries_db, emails_db=emails_db)
 
 
 def _clamp_limit(raw, default, maximum):
@@ -125,11 +105,14 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
     def stats():
         s, e = sdb(), edb()
         try:
+            cov = build_coverage(s, e.email_labels())
             return jsonify({
                 'stories': s.total_stories(),
-                'emails': e.count_emails(),
-                'quarantined': s.quarantine_count(),
+                'emails': cov['emails_total'],
+                'summarized_emails': cov['emails_summarized'],
+                'quarantined': cov['quarantined'],
                 'story_labels': s.list_labels(),
+                'coverage': cov['labels'],
             })
         finally:
             s.close()
@@ -152,8 +135,8 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
                 label=request.args.get('label') or None,
                 category=request.args.get('category') or None,
                 keyword=request.args.get('keyword') or None,
-                since=_epoch(request.args.get('since')),
-                until=_epoch_end(request.args.get('until')),
+                since=day_start(request.args.get('since')),
+                until=day_end(request.args.get('until')),
                 limit=_clamp_limit(request.args.get('limit'), 50, 500),
             )
             return jsonify([_story_out(r) for r in rows])
@@ -168,7 +151,8 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
             return jsonify({'error': 'empty question'}), 400
         cfg = app.config['NL_CONFIG'] or load_config()
         try:
-            answer = _run_nl_query(q, cfg)
+            answer = _run_nl_query(q, cfg, summaries_db=app.config['SUMMARIES_DB'],
+                                   emails_db=app.config['EMAILS_DB'])
         except SystemExit as ex:                       # e.g. missing API key
             return jsonify({'error': str(ex)}), 400
         except Exception as ex:                         # noqa: BLE001 - surface to UI
@@ -183,6 +167,7 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
             rows = e.search_emails(
                 label=request.args.get('label') or None,
                 flagged_only=request.args.get('flagged') == '1',
+                text=(request.args.get('text') or '').strip() or None,
                 limit=_clamp_limit(request.args.get('limit'), 100, 1000),
             )
             return jsonify([dict(r) for r in rows])

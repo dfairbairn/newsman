@@ -4,12 +4,17 @@ Kept deliberately apart from emails.db — this is the queryable knowledge base.
 Stories are immutable once extracted, so the FTS5 index is populated inline at
 insert (no triggers). Mirrors the patterns in storage/database.py.
 """
+import datetime
 import json
 import os
 import sqlite3
 import time
 
 from summaries.models import Story
+
+# Ledger statuses that mean "finished" (record_email defaults to 'ok'; quarantine writes
+# 'quarantined'). Anything else -- batch errored/expired/canceled -- is retried next run.
+DONE_SQL = "COALESCE(status, 'ok') IN ('ok', 'quarantined')"
 
 CREATE_STORIES = """
 CREATE TABLE IF NOT EXISTS stories (
@@ -146,15 +151,16 @@ class SummaryDB:
     # ---- idempotency --------------------------------------------------------
     def is_summarized(self, message_id: str, label: str) -> bool:
         row = self.conn.execute(
-            "SELECT 1 FROM summarized_emails WHERE message_id = ? AND label = ?",
+            "SELECT 1 FROM summarized_emails WHERE message_id = ? AND label = ? AND " + DONE_SQL,
             (message_id, label),
         ).fetchone()
         return row is not None
 
     def summarized_keys(self) -> set:
-        """Set of (message_id, label) pairs already processed."""
-        return {(r[0], r[1]) for r in
-                self.conn.execute("SELECT message_id, label FROM summarized_emails")}
+        """Set of (message_id, label) pairs already processed. Batch failures
+        (errored/expired/canceled) are recorded but NOT counted, so re-runs retry them."""
+        return {(r[0], r[1]) for r in self.conn.execute(
+            "SELECT message_id, label FROM summarized_emails WHERE " + DONE_SQL)}
 
     # ---- reads (used by the query tools) ------------------------------------
     def _where(self, text=None, label=None, category=None, keyword=None, since=None, until=None):
@@ -162,8 +168,10 @@ class SummaryDB:
         if text:
             # Quote each token so FTS5 treats operator-like characters as literals
             # (implicit AND between tokens); robust to arbitrary model/user input.
+            # Trailing * makes tokens of >= 4 chars prefix queries ("ransom" matches
+            # "ransomware"); shorter ones stay exact so "AI" doesn't match "aircraft".
             tokens = [t for t in text.replace('"', ' ').split() if t]
-            fts = ' '.join(f'"{t}"' for t in tokens)
+            fts = ' '.join(f'"{t}"*' if len(t) >= 4 else f'"{t}"' for t in tokens)
             if fts:
                 clauses.append(
                     "s.id IN (SELECT story_id FROM stories_fts WHERE stories_fts MATCH ?)")
@@ -208,6 +216,19 @@ class SummaryDB:
         ).fetchall()
         return [{"label": r["label"], "stories": r["n"]} for r in rows]
 
+    def ok_counts(self) -> dict:
+        """{label: emails successfully summarized} -- ledger status 'ok' only.
+        Quarantined emails are counted separately (quarantined_counts), never as summarized."""
+        return {r[0]: r[1] for r in self.conn.execute(
+            "SELECT label, COUNT(*) FROM summarized_emails "
+            "WHERE COALESCE(status, 'ok') = 'ok' GROUP BY label")}
+
+    def quarantined_counts(self) -> dict:
+        """{label: emails diverted to quarantine} from the ledger."""
+        return {r[0]: r[1] for r in self.conn.execute(
+            "SELECT label, COUNT(*) FROM summarized_emails "
+            "WHERE status = 'quarantined' GROUP BY label")}
+
     def total_stories(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM stories").fetchone()[0]
 
@@ -224,7 +245,47 @@ class SummaryDB:
         self.conn.close()
 
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'storage', 'summaries.db')
+def build_coverage(sdb: 'SummaryDB', email_labels: list) -> dict:
+    """Per-label summarization coverage, shared by the Ask-AI tool and the web UI.
+    `email_labels` is emails.db's email_labels() rows ({'label', 'n'}). Totals are summed
+    over exactly those rows, so they always agree with the per-label breakdown."""
+    done, quar = sdb.ok_counts(), sdb.quarantined_counts()
+    stories = {r['label']: r['stories'] for r in sdb.list_labels()}
+    labels = [{'label': r['label'], 'emails': r['n'], 'summarized': done.get(r['label'], 0),
+               'quarantined': quar.get(r['label'], 0), 'stories': stories.get(r['label'], 0)}
+              for r in email_labels]
+    return {
+        'labels': labels,
+        'emails_total': sum(l['emails'] for l in labels),
+        'emails_summarized': sum(l['summarized'] for l in labels),
+        'quarantined': sum(l['quarantined'] for l in labels),
+    }
+
+
+# NEWSMAN_SUMMARIES_DB overrides the location (e.g. to run the pipeline against a temp copy).
+DB_PATH = (os.environ.get('NEWSMAN_SUMMARIES_DB')
+           or os.path.join(os.path.dirname(os.path.dirname(__file__)), 'storage', 'summaries.db'))
+
+
+def day_start(s):
+    """Epoch of local midnight starting YYYY-MM-DD, or None for empty/invalid input."""
+    if not s:
+        return None
+    try:
+        return int(datetime.datetime.strptime(s, '%Y-%m-%d').timestamp())
+    except ValueError:
+        return None
+
+
+def day_end(s):
+    """Epoch of the last second of YYYY-MM-DD (inclusive 'until'; DST-safe), or None."""
+    if not s:
+        return None
+    try:
+        d = datetime.datetime.strptime(s, '%Y-%m-%d')
+    except ValueError:
+        return None
+    return int((d + datetime.timedelta(days=1)).timestamp()) - 1
 
 
 def ensure_summary_db(db_path: str = DB_PATH) -> SummaryDB:

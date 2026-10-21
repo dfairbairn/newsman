@@ -5,3 +5,4 @@ token.json
 storage/*.db
 storage/raw_eml/
 logs/
+storage/*.bak*

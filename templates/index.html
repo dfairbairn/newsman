@@ -88,6 +88,7 @@
   <!-- EMAILS -->
   <section class="panel" id="panel-emails">
     <div class="filters">
+      <input id="e-text" placeholder="search subject/body…" style="min-width:200px">
       <select id="e-label"><option value="">all labels</option></select>
       <label class="muted"><input type="checkbox" id="e-flagged"> flagged only</label>
       <input id="e-limit" type="number" value="100" min="1" max="1000" style="width:80px" title="limit">
@@ -114,7 +115,10 @@ async function jget(u){ const r = await fetch(u); return r.json(); }
 
 async function init(){
   const st = await jget('/api/stats');
-  $('#stats').textContent = `${st.stories} stories · ${st.emails} emails · ${st.quarantined} quarantined`;
+  $('#stats').textContent = `${st.stories} stories · ${st.summarized_emails}/${st.emails} emails summarized · ${st.quarantined} quarantined`;
+  const gaps = (st.coverage||[]).filter(c => c.summarized < c.emails)
+    .map(c => `${c.label}: ${c.summarized}/${c.emails}`);
+  $('#stats').title = gaps.length ? 'Not fully summarized — ' + gaps.join(', ') : 'All emails summarized';
   const labels = await jget('/api/labels');
   for (const l of labels) $('#s-label').add(new Option(`${l.label} (${l.stories})`, l.label));
   const el = await jget('/api/email_labels');
@@ -158,6 +162,7 @@ async function ask(){
 
 async function loadEmails(){
   const p = new URLSearchParams();
+  if ($('#e-text').value.trim()) p.set('text', $('#e-text').value.trim());
   if ($('#e-label').value) p.set('label', $('#e-label').value);
   if ($('#e-flagged').checked) p.set('flagged','1');
   p.set('limit', $('#e-limit').value||'100');
@@ -166,7 +171,7 @@ async function loadEmails(){
   $('#emails').innerHTML = rows.map(r => `
     <tr class="email-row" onclick="viewEmail(${r.id})">
       <td>${new Date((r.timestamp||0)*1000).toISOString().slice(0,10)}</td>
-      <td>${esc(r.label)}</td><td>${esc(r.subject)}</td>
+      <td>${esc(r.label)}</td><td>${esc(r.subject)}${r.snippet ? `<div class="muted">…${esc(r.snippet)}…</div>` : ''}</td>
       <td>${r.injection_flags ? `<span class="chip flag">⚠</span> ${esc(r.injection_flags)}` : ''}</td>
     </tr>`).join('') || '<tr><td colspan="4" class="muted">No emails.</td></tr>';
 }
@@ -180,6 +185,7 @@ async function viewEmail(id){
   b.scrollIntoView({behavior:'smooth', block:'nearest'});
 }
 
+$('#e-text').addEventListener('keydown', ev => { if (ev.key === 'Enter') loadEmails(); });
 init();
 </script>
 </body>

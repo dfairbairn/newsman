@@ -163,8 +163,30 @@ def _first_json(content_blocks) -> dict:
     return {}
 
 
+# Token usage per model for the current run_extract() call: {label: [input, output]}.
+# Logged at the end of a run so a small --sync sample can be extrapolated to a backfill.
+_usage: dict = {}
+
+
+def _track(key: str, resp):
+    u = getattr(resp, 'usage', None)
+    if u is None:
+        return
+    tot = _usage.setdefault(key, [0, 0])
+    tot[0] += (u.input_tokens or 0) + (getattr(u, 'cache_read_input_tokens', 0) or 0) \
+        + (getattr(u, 'cache_creation_input_tokens', 0) or 0)
+    tot[1] += u.output_tokens or 0
+
+
+def _log_usage():
+    for key, (inp, out) in sorted(_usage.items()):
+        logger.info("usage %s: %d input / %d output tokens", key, inp, out)
+
+
 def _count_stories(client, model: str, row) -> tuple[int, bool]:
-    data = _first_json(client.messages.create(**_count_params(model, row)).content)
+    resp = client.messages.create(**_count_params(model, row))
+    _track(model, resp)
+    data = _first_json(resp.content)
     return max(int(data.get("count", 1) or 1), 1), bool(data.get("is_list_of_items"))
 
 
@@ -229,6 +251,7 @@ def run_extract(label=None, since=None, limit=None, sync=False, config=None,
     Returns (emails_processed, stories, quarantined)."""
     cfg = config if config is not None else load_config()
     client, extract_model, count_model = _client(cfg)
+    _usage.clear()
     db = ensure_summary_db()
     edb = ensure_db()
     try:
@@ -247,6 +270,7 @@ def run_extract(label=None, since=None, limit=None, sync=False, config=None,
             emails, stories = _extract_batch(client, extract_model, count_model, db, to_process)
         return (emails, stories, quarantined)
     finally:
+        _log_usage()
         edb.close()
         db.close()
 
@@ -256,6 +280,7 @@ def _extract_sync(client, extract_model, count_model, db, rows) -> tuple[int, in
     for row in rows:
         count, is_list = _count_stories(client, count_model, row)
         resp = client.messages.create(**_extract_params(extract_model, row, count, is_list))
+        _track(extract_model, resp)
         ext = _parse_extraction(resp.content)
         _store(db, row, ext, extract_model)
         total += len(ext.stories)
@@ -293,6 +318,7 @@ def _extract_batch(client, extract_model, count_model, db, rows) -> tuple[int, i
         if row is None:
             continue
         if result.result.type == "succeeded":
+            _track(f"{extract_model} (batch)", result.result.message)
             ext = _parse_extraction(result.result.message.content)
             _store(db, row, ext, extract_model)
             emails += 1

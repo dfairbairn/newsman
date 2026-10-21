@@ -122,10 +122,21 @@ class TestEmailsApi(WebBase):
 class TestQueryApi(WebBase):
     def test_query_mocked(self):
         orig = webserver._run_nl_query
-        webserver._run_nl_query = lambda q, config: f"ANSWER to: {q}"
+        webserver._run_nl_query = lambda q, config, **kw: f"ANSWER to: {q}"
         try:
             d = self.c.post('/api/query', json={'question': 'how many?'}).get_json()
             self.assertEqual(d['answer'], "ANSWER to: how many?")
+        finally:
+            webserver._run_nl_query = orig
+
+    def test_query_uses_app_db_paths(self):
+        # Ask AI must search the same DBs the UI is browsing (--summaries-db/--emails-db).
+        seen = {}
+        orig = webserver._run_nl_query
+        webserver._run_nl_query = lambda q, config, **kw: seen.update(kw) or "ok"
+        try:
+            self.c.post('/api/query', json={'question': 'x'})
+            self.assertEqual(seen, {'summaries_db': self.spath, 'emails_db': self.epath})
         finally:
             webserver._run_nl_query = orig
 
@@ -135,7 +146,7 @@ class TestQueryApi(WebBase):
     def test_query_error_500(self):
         orig = webserver._run_nl_query
 
-        def boom(q, config):
+        def boom(q, config, **kw):
             raise RuntimeError("nope")
         webserver._run_nl_query = boom
         try:
@@ -148,7 +159,7 @@ class TestQueryApi(WebBase):
     def test_query_missing_key_400(self):
         orig = webserver._run_nl_query
 
-        def needs_key(q, config):
+        def needs_key(q, config, **kw):
             raise SystemExit("Set [llm].api_key in newsletter.toml to use the summarizer.")
         webserver._run_nl_query = needs_key
         try:
@@ -159,10 +170,10 @@ class TestQueryApi(WebBase):
 
 
 class TestHelpers(unittest.TestCase):
-    def test_epoch(self):
-        self.assertIsInstance(webserver._epoch("2026-01-01"), int)
-        self.assertIsNone(webserver._epoch(""))
-        self.assertIsNone(webserver._epoch("bad"))
+    def test_uses_shared_date_helpers(self):
+        from summaries.db import day_end, day_start
+        self.assertIs(webserver.day_start, day_start)
+        self.assertIs(webserver.day_end, day_end)
 
     def test_story_out_no_message_id(self):
         out = webserver._story_out({"title": "t", "summary": "s", "label": "L",
@@ -232,6 +243,35 @@ class TestApiHardening(WebBase):
         s.close()
         d = self.c.get('/api/stories?since=2026-11-01&until=2026-11-01&text=LateDst').get_json()
         self.assertEqual([x['title'] for x in d], ["LateDst"])
+
+
+class TestSearchAndCoverage(WebBase):
+    def test_stories_prefix_search(self):
+        d = self.c.get('/api/stories?text=ransom').get_json()
+        self.assertEqual([r['title'] for r in d], ["KillSec dismantled"])
+
+    def test_emails_text_search_with_snippet(self):
+        d = self.c.get('/api/emails?text=BODY%20ONE').get_json()
+        self.assertEqual([r['subject'] for r in d], ["Risky Bulletin"])
+        self.assertIn('body one', d[0]['snippet'])
+        self.assertNotIn('body', d[0])
+
+    def test_emails_text_search_composes_with_filters(self):
+        self.assertEqual(self.c.get('/api/emails?text=body&flagged=1').get_json()[0]['subject'],
+                         "Weekly roundup")
+        self.assertEqual(self.c.get('/api/emails?text=body&label=Risky').get_json()[0]['subject'],
+                         "Risky Bulletin")
+        self.assertEqual(self.c.get('/api/emails?text=%25').get_json(), [])   # literal '%'
+
+    def test_blank_text_means_no_filter(self):
+        self.assertEqual(len(self.c.get('/api/emails?text=%20%20').get_json()), 2)
+
+    def test_stats_coverage(self):
+        d = self.c.get('/api/stats').get_json()
+        self.assertEqual(d['summarized_emails'], 0)            # quarantined != summarized
+        self.assertEqual(d['quarantined'], 1)
+        cov = {c['label']: (c['emails'], c['summarized']) for c in d['coverage']}
+        self.assertEqual(cov, {'Risky-Biz': (1, 0), 'Suspicious': (1, 0)})
 
 
 class TestCli(unittest.TestCase):

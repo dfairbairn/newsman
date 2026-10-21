@@ -1,5 +1,6 @@
-import sqlite3
 import os
+import pathlib
+import sqlite3
 
 from storage.models import Email
 
@@ -35,10 +36,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_message_id_label
 """
 
 
+SNIPPET_CHARS = 240
+
+
 class DatabaseManager:
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, read_only: bool = False):
         self.db_path = db_path
-        self.conn = sqlite3.connect(db_path)
+        if read_only:   # never creates the file; any write raises
+            self.conn = sqlite3.connect(pathlib.Path(db_path).resolve().as_uri() + '?mode=ro',
+                                        uri=True)
+        else:
+            self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
 
     def init_db(self):
@@ -89,21 +97,58 @@ class DatabaseManager:
         return cur.fetchall()
 
     def search_emails(self, label: str = None, flagged_only: bool = False,
-                      limit: int = 200) -> list[sqlite3.Row]:
-        """Metadata-oriented email listing for the web UI (body excluded for size)."""
+                      limit: int = 200, text: str = None, since: int = None,
+                      until: int = None, exclude_flagged: bool = False) -> list[sqlite3.Row]:
+        """Metadata-oriented email listing for the web UI (body excluded for size).
+        `text` is a case-insensitive substring match on subject/body; when given, each
+        row also carries a short `snippet` of body text around the first match."""
+        where, params = self._email_where(label, flagged_only, text, since, until,
+                                          exclude_flagged)
+        snippet = ""
+        snippet_params = ()
+        if text:
+            # ~SNIPPET_CHARS of body centred on the first (case-insensitive) match;
+            # empty when only the subject matched (the subject already shows it).
+            snippet = (", CASE WHEN instr(lower(body), lower(?)) = 0 THEN '' ELSE "
+                       "substr(body, max(1, instr(lower(body), lower(?)) - ?), ?) END AS snippet")
+            snippet_params = (text, text, SNIPPET_CHARS // 2, SNIPPET_CHARS)
+        rows = self.conn.execute(
+            "SELECT id, message_id, subject, sender, timestamp, label, injection_flags, "
+            "length(body) AS body_len" + snippet + " FROM emails" + where +
+            " ORDER BY timestamp DESC LIMIT ?", (*snippet_params, *params, int(limit))
+        ).fetchall()
+        return rows
+
+    def count_matching_emails(self, label: str = None, flagged_only: bool = False,
+                              text: str = None, since: int = None, until: int = None,
+                              exclude_flagged: bool = False) -> int:
+        where, params = self._email_where(label, flagged_only, text, since, until,
+                                          exclude_flagged)
+        return self.conn.execute("SELECT COUNT(*) FROM emails" + where, params).fetchone()[0]
+
+    @staticmethod
+    def _email_where(label=None, flagged_only=False, text=None, since=None, until=None,
+                     exclude_flagged=False):
         clauses, params = [], []
         if label:
             clauses.append("label LIKE ?")
             params.append(f"%{label}%")
         if flagged_only:
             clauses.append("injection_flags <> ''")
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        rows = self.conn.execute(
-            "SELECT id, message_id, subject, sender, timestamp, label, injection_flags, "
-            "length(body) AS body_len FROM emails" + where +
-            " ORDER BY timestamp DESC LIMIT ?", (*params, int(limit))
-        ).fetchall()
-        return rows
+        if exclude_flagged:
+            clauses.append("COALESCE(injection_flags, '') = ''")
+        if text:
+            # LIKE is case-insensitive for ASCII; escape so % and _ match literally.
+            pat = '%' + text.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+            clauses.append("(subject LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')")
+            params += [pat, pat]
+        if since is not None:
+            clauses.append("timestamp >= ?")
+            params.append(int(since))
+        if until is not None:
+            clauses.append("timestamp <= ?")
+            params.append(int(until))
+        return ((" WHERE " + " AND ".join(clauses)) if clauses else ""), params
 
     def get_email(self, email_id: int) -> sqlite3.Row:
         return self.conn.execute(
@@ -122,7 +167,8 @@ class DatabaseManager:
         self.conn.close()
 
 
-DB_PATH = os.path.join(os.path.dirname(__file__), 'emails.db')
+# NEWSMAN_EMAILS_DB overrides the location (e.g. to run the pipeline against a temp copy).
+DB_PATH = os.environ.get('NEWSMAN_EMAILS_DB') or os.path.join(os.path.dirname(__file__), 'emails.db')
 
 
 def ensure_db(db_path: str = DB_PATH) -> DatabaseManager:
