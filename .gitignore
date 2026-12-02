@@ -6,3 +6,6 @@ storage/*.db
 storage/raw_eml/
 logs/
 storage/*.bak*
+eval/
+misc/
+output/
