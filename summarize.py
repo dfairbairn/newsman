@@ -10,10 +10,12 @@ in the separate summaries.db; query answers natural-language questions over them
 import argparse
 
 from query_account import load_config, setup_logging, _parse_duration
+from version import __version__
 
 
 def main():
     parser = argparse.ArgumentParser(description="Newsletter summarization engine.")
+    parser.add_argument('--version', action='version', version=f"newsman {__version__}")
     sub = parser.add_subparsers(dest='command')
 
     p_ex = sub.add_parser('extract', help="Decompose ingested emails into stories")

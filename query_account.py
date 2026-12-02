@@ -6,6 +6,7 @@ backend module under access/ and a matching branch in AccountQuery.__init__.
 import argparse
 import datetime
 import email as email_lib
+import hashlib
 import logging
 import os
 import pickle
@@ -21,6 +22,7 @@ from access import imap as access_imap
 from storage.database import ensure_db
 from storage.models import Email
 from storage.sanitizer import PromptInjectionScanner, sanitize_to_text
+from version import __version__
 
 logger = logging.getLogger('newsletter')
 
@@ -51,7 +53,7 @@ def setup_logging(config: dict):
         force=True,
         handlers=handlers,
     )
-    for noisy in ('httpx', 'httpcore', 'anthropic', 'urllib3'):
+    for noisy in ('httpx', 'httpcore', 'httpx2', 'httpcore2', 'anthropic', 'urllib3'):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
@@ -119,6 +121,42 @@ def _parse_email(raw_message, label) -> Email:
     )
 
 
+def _decode_payload(payload: bytes, charset) -> str:
+    """Decode a MIME part. Unknown/bogus charset labels (e.g. 'unknown-8bit', 'x-user-defined')
+    raise LookupError even with errors='replace', so fall back to utf-8 then latin-1."""
+    for cs in (charset or 'utf-8', 'utf-8'):
+        try:
+            return payload.decode(cs, errors='replace')
+        except LookupError:
+            continue
+    return payload.decode('latin-1')
+
+
+def _to_epoch(dt: datetime.datetime) -> int:
+    """Epoch seconds; a tz-less datetime is taken as UTC (not the host's local zone)."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return int(dt.timestamp())
+
+
+def _imap_timestamp(msg) -> int:
+    """Message time: the Date header (kept for consistency with existing rows and .eml files),
+    falling back to the server INTERNALDATE the imap backend attaches, else 0."""
+    date_hdr = msg.get('Date', '')
+    if date_hdr:
+        try:
+            return _to_epoch(parsedate_to_datetime(date_hdr))
+        except (TypeError, ValueError, IndexError, OverflowError):
+            pass
+    idate = getattr(msg, 'imap_internaldate', None)
+    if idate:
+        try:
+            return _to_epoch(datetime.datetime.strptime(idate, '%d-%b-%Y %H:%M:%S %z'))
+        except ValueError:
+            pass
+    return 0
+
+
 def _parse_email_imap(msg, label) -> Email:
     """Parse an IMAP RFC822 email.message.Message (imap backend) into an Email."""
     html_parts, text_parts = [], []
@@ -130,26 +168,28 @@ def _parse_email_imap(msg, label) -> Email:
         payload = part.get_payload(decode=True)
         if not payload:
             continue
-        charset = part.get_content_charset() or 'utf-8'
-        decoded = payload.decode(charset, errors='replace')
+        decoded = _decode_payload(payload, part.get_content_charset())
         (html_parts if ctype == 'text/html' else text_parts).append(decoded)
-
-    timestamp = 0
-    date_hdr = msg.get('Date', '')
-    if date_hdr:
-        try:
-            timestamp = int(parsedate_to_datetime(date_hdr).timestamp())
-        except (TypeError, ValueError):
-            timestamp = 0
 
     return Email(
         subject=_decode_mime_header(msg.get('Subject', '')),
         body=_pick_body(html_parts, text_parts),
-        timestamp=timestamp,
+        timestamp=_imap_timestamp(msg),
         sender=_decode_mime_header(msg.get('From', '')),
         label=label,
         message_id=(msg.get('Message-ID') or '').strip(),
     )
+
+
+def _header(raw, name) -> str:
+    """Best-effort raw header lookup on either backend shape (for log messages)."""
+    try:
+        if isinstance(raw, email_lib.message.Message):
+            return raw.get(name, '') or ''
+        hdrs = raw.get('payload', {}).get('headers', [])
+        return next((h['value'] for h in hdrs if h['name'].lower() == name.lower()), '')
+    except Exception:
+        return ''
 
 
 def _parse_any(raw, label) -> Email:
@@ -212,6 +252,8 @@ class AccountQuery:
             self._fetch_labels = lambda: access_oauth.fetch_labels(service)
             self._fetch_raw = lambda label, **kw: access_oauth.fetch_messages(service, label, **kw)
             self._parse = _parse_email
+            self._mark_read = None      # oauth marks read inside fetch_messages(mark_read=True)
+            self._close = lambda: None
         elif backend == 'imap':
             imap_cfg = config.get('imap', {})
             host = imap_cfg.get('host', 'imap.gmail.com')
@@ -224,12 +266,22 @@ class AccountQuery:
                     "imap backend requires 'sender' and 'app_password' (or 'password') "
                     f"under [imap] in {CONFIG_PATH}"
                 )
-            conn = access_imap.connect(host, user, password)
+            conn = access_imap.connect(host, user, password,
+                                       timeout=imap_cfg.get('timeout', access_imap.DEFAULT_TIMEOUT))
             self._fetch_labels = lambda: access_imap.fetch_labels(conn)
             self._fetch_raw = lambda label, **kw: access_imap.fetch_messages(conn, label, **kw)
             self._parse = _parse_email_imap
+            # Mark read only AFTER a message is safely stored (see ingest()).
+            self._mark_read = lambda label, msgs: access_imap.mark_seen(
+                conn, label, [getattr(m, 'imap_uid', None) for m in msgs])
+            self._close = conn.close
         else:
             raise ValueError(f"Unknown backend: '{backend}'")
+        self.failed_labels: list[str] = []      # filled by ingest()/archive_eml()
+        self.failed_messages = 0
+
+    def close(self):
+        self._close()
 
     def list_labels(self):
         labels = self._fetch_labels()
@@ -256,21 +308,42 @@ class AccountQuery:
         user labels. unread/since/max_results/mark_read are passed to the backend;
         bodies are sanitized to clean text unless sanitize=False, and scanned for
         prompt injection if a scanner is given. Returns (newly_inserted, total_fetched);
-        duplicates are skipped by (message_id, label)."""
+        duplicates are skipped by (message_id, label).
+
+        Failures are isolated: a label that can't be fetched is recorded in
+        self.failed_labels, and a message that can't be parsed/stored is counted in
+        self.failed_messages (and, on imap, left unread so a later --unread run retries it)."""
         labels = [label] if label else self.user_labels()
+        self.failed_labels, self.failed_messages = [], 0
+        # Backends with a separate mark step (imap) fetch non-destructively and mark only
+        # what was stored; others (oauth) mark inside the fetch.
+        defer_mark = mark_read and self._mark_read is not None
         total_inserted = total_fetched = 0
         for lbl in labels:
             try:
                 raw = self._fetch_raw(lbl, max_results=max_results, unseen_only=unread,
-                                      since=since, mark_read=mark_read)
+                                      since=since, mark_read=mark_read and not defer_mark)
             except Exception as e:
-                logger.warning("skip '%s': %s", lbl, e)
+                logger.error("FAILED label '%s': %s: %s", lbl, type(e).__name__, e)
+                self.failed_labels.append(lbl)
                 continue
-            inserted = 0
+            inserted, done = 0, []
             for r in raw:
-                email = self._parse(r, lbl)
-                if process_and_store(email, db, sanitize=sanitize, scanner=scanner):
-                    inserted += 1
+                try:
+                    email = self._parse(r, lbl)
+                    if process_and_store(email, db, sanitize=sanitize, scanner=scanner):
+                        inserted += 1
+                    done.append(r)           # stored or already present: safe to mark read
+                except Exception as e:
+                    self.failed_messages += 1
+                    logger.exception("FAILED message in '%s' (subject=%r): %s", lbl,
+                                     _decode_mime_header(_header(r, 'Subject'))[:70], e)
+            if defer_mark and done:
+                try:
+                    self._mark_read(lbl, done)
+                except Exception as e:
+                    logger.warning("stored %d message(s) from '%s' but could not mark them read: %s",
+                                   len(done), lbl, e)
             total_inserted += inserted
             total_fetched += len(raw)
             logger.info("  %s: +%d new / %d fetched", lbl, inserted, len(raw))
@@ -303,12 +376,14 @@ class AccountQuery:
         repeatable offline experiments. No label = all user labels. Returns files written."""
         out_dir = out_dir or EML_ARCHIVE_PATH
         labels = [label] if label else self.user_labels()
+        self.failed_labels = []
         total = 0
         for lbl in labels:
             try:
                 raws = self._fetch_raw(lbl, max_results=max_results, since=since, mark_read=False)
             except Exception as e:
-                logger.warning("skip '%s': %s", lbl, e)
+                logger.error("FAILED label '%s': %s: %s", lbl, type(e).__name__, e)
+                self.failed_labels.append(lbl)
                 continue
             lbl_dir = os.path.join(out_dir, _slug(lbl))
             os.makedirs(lbl_dir, exist_ok=True)
@@ -319,7 +394,10 @@ class AccountQuery:
                     logger.warning("cannot export .eml for this backend; skipping")
                     continue
                 email = self._parse(raw, lbl)
-                fname = f"{email.timestamp}_{_slug(email.subject or 'no_subject')[:40]}.eml"
+                # Short Message-ID hash: two issues with the same second+subject no longer
+                # overwrite each other, and re-archiving the same message is idempotent.
+                mid = hashlib.sha1((email.message_id or repr(email.timestamp)).encode()).hexdigest()[:8]
+                fname = f"{email.timestamp}_{_slug(email.subject or 'no_subject')[:40]}_{mid}.eml"
                 with open(os.path.join(lbl_dir, fname), 'wb') as f:
                     f.write(data)
                 saved += 1
@@ -331,6 +409,7 @@ class AccountQuery:
 
 def main():
     parser = argparse.ArgumentParser(description="Query an email account.")
+    parser.add_argument('--version', action='version', version=f"newsman {__version__}")
     parser.add_argument('--backend', choices=['oauth', 'imap'], default=None,
                         help="Account access method; required for account operations "
                              "(not for `ingest -f/-p`)")
@@ -412,7 +491,17 @@ def main():
     if not args.backend:
         parser.error(f"--backend is required for '{args.command}' (choose oauth or imap)")
     q = AccountQuery(backend=args.backend, config=config)
+    try:
+        _run_account_command(q, args)
+    finally:
+        q.close()
+    if q.failed_labels or q.failed_messages:
+        logger.error("Completed with failures: %d label(s) %s, %d message(s) — see log",
+                     len(q.failed_labels), q.failed_labels, q.failed_messages)
+        raise SystemExit(1)
 
+
+def _run_account_command(q, args):
     if args.command == 'labels':
         q.list_labels()
 

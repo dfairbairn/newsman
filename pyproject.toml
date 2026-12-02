@@ -1,0 +1,14 @@
+[project]
+name = "newsman"
+description = "Newsletter ingestion, story extraction and natural-language querying"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dynamic = ["version", "dependencies"]
+
+[tool.setuptools.dynamic]
+version = { attr = "version.__version__" }
+dependencies = { file = ["requirements.txt"] }
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
