@@ -12,16 +12,17 @@ import datetime
 import ipaddress
 import logging
 import os
-import urllib.parse
 
 from flask import Flask, abort, jsonify, render_template, request
 
 from storage.database import DatabaseManager, DB_PATH as EMAILS_DB_PATH
 from summaries.db import SummaryDB, DB_PATH as SUMMARIES_DB_PATH, build_coverage, day_end, day_start
 from summaries.models import Category
+from summaries.query import gmail_account, gmail_link
 from typing import get_args
 
 from query_account import load_config, setup_logging
+from version import __version__
 
 logger = logging.getLogger('newsletter.web')
 
@@ -62,11 +63,22 @@ def _is_loopback(host: str) -> bool:
         return False        # wildcard shorthand ('0'), hostnames, etc.: assume reachable
 
 
-def _story_out(r: dict) -> dict:
+def _ts_date(ts) -> str:
+    return datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d') if ts else ''
+
+
+def _with_total(rows: list, total: int):
+    """JSON list response plus X-Total-Count (all matches, ignoring the limit). The body
+    stays a plain list so existing clients keep working."""
+    resp = jsonify(rows)
+    resp.headers['X-Total-Count'] = str(total)
+    return resp
+
+
+def _story_out(r: dict, account: str = '') -> dict:
     ts = r.get('published_ts') or 0
     mid = r.get('message_id', '') or ''
-    link = (f"https://mail.google.com/mail/#search/rfc822msgid:{urllib.parse.quote(mid)}"
-            if mid else '')
+    link = gmail_link(mid, account)
     return {
         'id': r.get('id'),
         'title': r.get('title'),
@@ -75,6 +87,7 @@ def _story_out(r: dict) -> dict:
         'newsletter': r.get('label'),
         'date': datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d') if ts else '',
         'urls': _safe_urls(r.get('urls', [])),
+        'keywords': r.get('keywords', []),
         'message_id': mid,
         'injection_flags': r.get('injection_flags', ''),
         'source_email_link': link,
@@ -86,6 +99,7 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
     app.config['SUMMARIES_DB'] = summaries_db or SUMMARIES_DB_PATH
     app.config['EMAILS_DB'] = emails_db or EMAILS_DB_PATH
     app.config['NL_CONFIG'] = config
+    app.config['GMAIL_ACCOUNT'] = gmail_account(config if config is not None else load_config())
 
     def sdb() -> SummaryDB:
         db = SummaryDB(app.config['SUMMARIES_DB'])
@@ -99,7 +113,48 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
 
     @app.route('/')
     def index():
-        return render_template('index.html', categories=CATEGORIES)
+        return render_template('index.html', categories=CATEGORIES, version=__version__)
+
+    @app.route('/api/overview')
+    def overview():
+        """Everything the UI needs to say what each search covers: per-label record counts
+        (emails, flagged, summarized, quarantined, stories, date range) plus totals."""
+        s, e = sdb(), edb()
+        try:
+            stats = e.label_stats()
+            cov = {c['label']: c for c in build_coverage(s, [{'label': r['label'], 'n': r['n']}
+                                                             for r in stats])['labels']}
+            labels = []
+            for r in stats:
+                c = cov[r['label']]
+                labels.append({
+                    'label': r['label'], 'emails': r['n'], 'flagged': r['flagged'] or 0,
+                    'summarized': c['summarized'], 'quarantined': c['quarantined'],
+                    'not_summarized': r['n'] - c['summarized'] - c['quarantined'],
+                    'stories': c['stories'],
+                    'first': _ts_date(r['first_ts']), 'last': _ts_date(r['last_ts']),
+                })
+            # Stories whose label no longer exists in emails.db still count toward the total.
+            cfg = app.config['NL_CONFIG'] or load_config()
+            return jsonify({
+                'version': __version__,
+                'labels': labels,
+                'totals': {
+                    'emails': sum(l['emails'] for l in labels),
+                    'flagged': sum(l['flagged'] for l in labels),
+                    'summarized': sum(l['summarized'] for l in labels),
+                    'quarantined': sum(l['quarantined'] for l in labels),
+                    'not_summarized': sum(l['not_summarized'] for l in labels),
+                    'stories': s.total_stories(),
+                    'keywords': s.distinct_keywords(),
+                    'labels': len(labels),
+                    'last_email': max((l['last'] for l in labels), default=''),
+                },
+                'query_model': (cfg.get('llm', {}) or {}).get('query_model', ''),
+            })
+        finally:
+            s.close()
+            e.close()
 
     @app.route('/api/stats')
     def stats():
@@ -107,6 +162,7 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
         try:
             cov = build_coverage(s, e.email_labels())
             return jsonify({
+                'version': __version__,
                 'stories': s.total_stories(),
                 'emails': cov['emails_total'],
                 'summarized_emails': cov['emails_summarized'],
@@ -130,16 +186,21 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
     def stories():
         s = sdb()
         try:
-            rows = s.search_stories(
+            filters = dict(
                 text=request.args.get('text') or None,
                 label=request.args.get('label') or None,
                 category=request.args.get('category') or None,
                 keyword=request.args.get('keyword') or None,
                 since=day_start(request.args.get('since')),
                 until=day_end(request.args.get('until')),
-                limit=_clamp_limit(request.args.get('limit'), 50, 500),
+                label_exact=request.args.get('label_exact') == '1',
             )
-            return jsonify([_story_out(r) for r in rows])
+            rows = s.search_stories(**filters, limit=_clamp_limit(request.args.get('limit'), 50, 500))
+            kws = s.keywords_for(r['id'] for r in rows)
+            for r in rows:
+                r['keywords'] = kws.get(r['id'], [])
+            return _with_total([_story_out(r, app.config['GMAIL_ACCOUNT']) for r in rows],
+                               s.count_stories(**filters))
         finally:
             s.close()
 
@@ -162,17 +223,30 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
 
     @app.route('/api/emails')
     def emails():
-        e = edb()
+        e, s = edb(), sdb()
         try:
-            rows = e.search_emails(
+            filters = dict(
                 label=request.args.get('label') or None,
                 flagged_only=request.args.get('flagged') == '1',
                 text=(request.args.get('text') or '').strip() or None,
-                limit=_clamp_limit(request.args.get('limit'), 100, 1000),
+                label_exact=request.args.get('label_exact') == '1',
             )
-            return jsonify([dict(r) for r in rows])
+            rows = e.search_emails(**filters, limit=_clamp_limit(request.args.get('limit'), 100, 1000))
+            # Whether each email is reachable by story search (Stories tab / Ask AI story tools).
+            ledger = s.ledger_status()
+            out = []
+            for r in rows:
+                d = dict(r)
+                status, n = ledger.get((d['message_id'], d['label']), (None, 0))
+                d['summary_status'] = ('summarized' if status == 'ok' else
+                                       'quarantined' if status == 'quarantined' else
+                                       'retry' if status else 'not summarized')
+                d['n_stories'] = n or 0
+                out.append(d)
+            return _with_total(out, e.count_matching_emails(**filters))
         finally:
             e.close()
+            s.close()
 
     @app.route('/api/emails/<int:email_id>')
     def email_detail(email_id):
@@ -209,6 +283,7 @@ def build_parser():
                "The UI has no authentication and exposes email bodies plus a paid LLM query\n"
                "endpoint -- only bind beyond localhost on a network you trust.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--version', action='version', version=f"newsman {__version__}")
     host = p.add_mutually_exclusive_group()
     host.add_argument('--host', default='127.0.0.1',
                       help="interface address to bind (default: 127.0.0.1, local only)")

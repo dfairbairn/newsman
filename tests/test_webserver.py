@@ -362,3 +362,65 @@ class TestCli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestScopeAndCounts(WebBase):
+    """0.1.x UI clarity features: totals, per-email story status, overview, exact labels."""
+
+    def setUp(self):
+        super().setUp()
+        s = SummaryDB(self.spath); s.init_db()
+        s.record_email("<m1@x>", "Risky-Biz", 1)
+        s.close()
+        e = DatabaseManager(self.epath); e.init_db()
+        e.insert_email("Unsummarized", "body three", 1791000000, "r@ghost.io",
+                       "Risky-Biz", message_id="<m3@x>")
+        e.insert_email("Sub-label issue", "body four", 1791000001, "n@x", "Risky-Biz/Extra",
+                       message_id="<m4@x>")
+        e.close()
+
+    def test_version_exposed(self):
+        from version import __version__
+        self.assertEqual(self.c.get('/api/stats').get_json()['version'], __version__)
+        self.assertIn(__version__.encode(), self.c.get('/').data)
+
+    def test_total_count_header_ignores_limit(self):
+        r = self.c.get('/api/emails?limit=1')
+        self.assertEqual(len(r.get_json()), 1)
+        self.assertEqual(r.headers['X-Total-Count'], '4')
+        r = self.c.get('/api/stories?limit=1')
+        self.assertEqual((len(r.get_json()), r.headers['X-Total-Count']), (1, '2'))
+
+    def test_story_keywords_included(self):
+        r = self.c.get('/api/stories?text=KillSec').get_json()[0]
+        self.assertEqual(r['keywords'], ['KillSec', 'Europol'])
+
+    def test_email_summary_status(self):
+        rows = {r['subject']: r for r in self.c.get('/api/emails').get_json()}
+        self.assertEqual((rows['Risky Bulletin']['summary_status'], rows['Risky Bulletin']['n_stories']),
+                         ('summarized', 1))
+        self.assertEqual(rows['Unsummarized']['summary_status'], 'not summarized')
+        self.assertEqual(rows['Weekly roundup']['summary_status'], 'quarantined')
+
+    def test_label_exact_vs_substring(self):
+        self.assertEqual(self.c.get('/api/emails?label=Risky-Biz').headers['X-Total-Count'], '3')
+        self.assertEqual(
+            self.c.get('/api/emails?label=Risky-Biz&label_exact=1').headers['X-Total-Count'], '2')
+        self.assertEqual(
+            self.c.get('/api/stories?label=Risky&label_exact=1').headers['X-Total-Count'], '0')
+
+    def test_overview_per_label_and_totals(self):
+        ov = self.c.get('/api/overview').get_json()
+        by = {l['label']: l for l in ov['labels']}
+        rb = by['Risky-Biz']
+        self.assertEqual((rb['emails'], rb['summarized'], rb['not_summarized'], rb['stories']),
+                         (2, 1, 1, 1))
+        self.assertEqual((rb['first'] != '', rb['last'] != ''), (True, True))
+        sus = by['Suspicious']
+        self.assertEqual((sus['flagged'], sus['quarantined'], sus['not_summarized']), (1, 1, 0))
+        T = ov['totals']
+        self.assertEqual((T['emails'], T['summarized'], T['quarantined'], T['flagged'], T['labels']),
+                         (4, 1, 1, 1, 3))
+        self.assertEqual(T['emails'], T['summarized'] + T['quarantined'] + T['not_summarized'])
+        self.assertEqual(T['stories'], 2)
+        self.assertEqual(T['keywords'], 3)

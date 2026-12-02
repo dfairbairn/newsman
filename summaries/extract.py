@@ -226,6 +226,25 @@ def _store(db, row, extraction: NewsletterExtraction, model: str):
     db.record_email(row['message_id'], row['label'], len(extraction.stories))
 
 
+def _store_response(db, row, msg, model: str) -> int | None:
+    """Store one extractor response; returns its story count. A truncated
+    (max_tokens) or unparseable response is NOT recorded as an ok email with 0
+    stories -- it gets a non-done ledger status so the next run retries it."""
+    status = 'truncated' if getattr(msg, 'stop_reason', None) == 'max_tokens' else None
+    if status is None:
+        try:
+            ext = NewsletterExtraction.model_validate(_first_json(msg.content))
+        except Exception:
+            status = 'unparsed'
+    if status:
+        logger.warning("  [%s] %s -> %s; will retry next run",
+                       row['label'], (row['subject'] or '')[:50], status)
+        db.record_email(row['message_id'], row['label'], 0, status=status)
+        return None
+    _store(db, row, ext, model)
+    return len(ext.stories)
+
+
 def _quarantine_split(db, cands, quarantine_sketchy: bool) -> tuple[list, int]:
     """If quarantine_sketchy, divert injection-flagged emails to the bin (and skip them
     from future runs). Returns (rows_to_process, quarantined_count)."""
@@ -276,18 +295,20 @@ def run_extract(label=None, since=None, limit=None, sync=False, config=None,
 
 
 def _extract_sync(client, extract_model, count_model, db, rows) -> tuple[int, int]:
-    total = 0
+    done = total = 0
     for row in rows:
         count, is_list = _count_stories(client, count_model, row)
         resp = client.messages.create(**_extract_params(extract_model, row, count, is_list))
         _track(extract_model, resp)
-        ext = _parse_extraction(resp.content)
-        _store(db, row, ext, extract_model)
-        total += len(ext.stories)
+        n = _store_response(db, row, resp, extract_model)
+        if n is None:
+            continue
+        done += 1
+        total += n
         logger.info("  [%s] %s -> counted %d%s, extracted %d",
                     row['label'], (row['subject'] or '')[:50], count,
-                    ' (list)' if is_list else '', len(ext.stories))
-    return (len(rows), total)
+                    ' (list)' if is_list else '', n)
+    return (done, total)
 
 
 def _extract_batch(client, extract_model, count_model, db, rows) -> tuple[int, int]:
@@ -319,10 +340,10 @@ def _extract_batch(client, extract_model, count_model, db, rows) -> tuple[int, i
             continue
         if result.result.type == "succeeded":
             _track(f"{extract_model} (batch)", result.result.message)
-            ext = _parse_extraction(result.result.message.content)
-            _store(db, row, ext, extract_model)
-            emails += 1
-            stories += len(ext.stories)
+            n = _store_response(db, row, result.result.message, extract_model)
+            if n is not None:
+                emails += 1
+                stories += n
         else:
             logger.warning("  %s failed: %s", result.custom_id, result.result.type)
             db.record_email(row['message_id'], row['label'], 0, status=result.result.type)

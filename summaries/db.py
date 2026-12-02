@@ -163,7 +163,8 @@ class SummaryDB:
             "SELECT message_id, label FROM summarized_emails WHERE " + DONE_SQL)}
 
     # ---- reads (used by the query tools) ------------------------------------
-    def _where(self, text=None, label=None, category=None, keyword=None, since=None, until=None):
+    def _where(self, text=None, label=None, category=None, keyword=None, since=None, until=None,
+               label_exact=False):
         clauses, params = [], []
         if text:
             # Quote each token so FTS5 treats operator-like characters as literals
@@ -176,7 +177,10 @@ class SummaryDB:
                 clauses.append(
                     "s.id IN (SELECT story_id FROM stories_fts WHERE stories_fts MATCH ?)")
                 params.append(fts)
-        if label:
+        if label and label_exact:
+            clauses.append("s.label = ?")
+            params.append(label)
+        elif label:
             clauses.append("s.label LIKE ?")
             params.append(f"%{label}%")
         if category:
@@ -195,8 +199,8 @@ class SummaryDB:
         return where, params
 
     def search_stories(self, text=None, label=None, category=None, keyword=None,
-                       since=None, until=None, limit=50) -> list[dict]:
-        where, params = self._where(text, label, category, keyword, since, until)
+                       since=None, until=None, limit=50, label_exact=False) -> list[dict]:
+        where, params = self._where(text, label, category, keyword, since, until, label_exact)
         rows = self.conn.execute(
             f"SELECT s.* FROM stories s{where} ORDER BY s.published_ts DESC LIMIT ?",
             (*params, int(limit)),
@@ -204,8 +208,8 @@ class SummaryDB:
         return [self._row_to_dict(r) for r in rows]
 
     def count_stories(self, text=None, label=None, category=None, keyword=None,
-                      since=None, until=None) -> int:
-        where, params = self._where(text, label, category, keyword, since, until)
+                      since=None, until=None, label_exact=False) -> int:
+        where, params = self._where(text, label, category, keyword, since, until, label_exact)
         return self.conn.execute(
             f"SELECT COUNT(*) FROM stories s{where}", params
         ).fetchone()[0]
@@ -228,6 +232,26 @@ class SummaryDB:
         return {r[0]: r[1] for r in self.conn.execute(
             "SELECT label, COUNT(*) FROM summarized_emails "
             "WHERE status = 'quarantined' GROUP BY label")}
+
+    def keywords_for(self, story_ids) -> dict:
+        """{story_id: [keyword, ...]} for the given ids (one query, for result lists)."""
+        ids = [int(i) for i in story_ids]
+        out = {i: [] for i in ids}
+        for i in range(0, len(ids), 500):               # stay under SQLite's variable limit
+            chunk = ids[i:i + 500]
+            for sid, kw in self.conn.execute(
+                    "SELECT story_id, keyword FROM story_keywords WHERE story_id IN (%s) "
+                    "ORDER BY rowid" % ','.join('?' * len(chunk)), chunk):
+                out[sid].append(kw)
+        return out
+
+    def ledger_status(self) -> dict:
+        """{(message_id, label): (status, n_stories)} for every email the extractor has seen."""
+        return {(r[0], r[1]): (r[2] or 'ok', r[3]) for r in self.conn.execute(
+            "SELECT message_id, label, status, n_stories FROM summarized_emails")}
+
+    def distinct_keywords(self) -> int:
+        return self.conn.execute("SELECT COUNT(DISTINCT keyword) FROM story_keywords").fetchone()[0]
 
     def total_stories(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM stories").fetchone()[0]

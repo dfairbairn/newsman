@@ -53,9 +53,36 @@ QUERY_SYSTEM = (
 )
 
 
+def gmail_account(cfg) -> str:
+    """Which signed-in Google account Gmail links should open: [web].gmail_account if set
+    (an address, or a /u/N index like "1"), else the ingest address ([imap]/[oauth] `sender`)."""
+    cfg = cfg or {}
+    return str(cfg.get('web', {}).get('gmail_account') or cfg.get('imap', {}).get('sender')
+               or cfg.get('oauth', {}).get('sender') or '').strip()
+
+
+def gmail_link(mid: str, account: str = '') -> str:
+    """Gmail search deep link for a Message-ID. Without `account` Gmail opens the browser's
+    *default* account, where the message usually isn't. An address goes in ?authuser= (picks the
+    account by email regardless of sign-in order); a bare digit is a /mail/u/N/ index.
+    Angle brackets are stripped: Gmail's rfc822msgid: wants the bare id."""
+    mid = (mid or '').strip().strip('<>')
+    if not mid:
+        return ''
+    if account.isdigit():
+        base = f"https://mail.google.com/mail/u/{account}/"
+    elif account:
+        base = f"https://mail.google.com/mail/?authuser={urllib.parse.quote(account, safe='@')}"
+    else:
+        base = "https://mail.google.com/mail/"
+    return f"{base}#search/rfc822msgid:{urllib.parse.quote(mid)}"
+
+
+_account = ''   # set per run_query from config; read by the tools via _gmail_link
+
+
 def _gmail_link(mid: str) -> str:
-    return (f"https://mail.google.com/mail/#search/rfc822msgid:{urllib.parse.quote(mid)}"
-            if mid else '')
+    return gmail_link(mid, _account)
 
 
 def _fmt(r: dict) -> dict:
@@ -179,8 +206,9 @@ def run_query(question: str, config=None, summaries_db=None, emails_db=None) -> 
 
 
 def _run_query_locked(question, config, summaries_db, emails_db) -> str:
-    global _db, _edb
+    global _db, _edb, _account
     cfg = config if config is not None else load_config()
+    _account = gmail_account(cfg)
     llm = cfg.get('llm', {})
     key = llm_api_key(llm)
     if not key or key.startswith('sk-ant-...'):

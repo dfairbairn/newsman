@@ -98,12 +98,15 @@ class DatabaseManager:
 
     def search_emails(self, label: str = None, flagged_only: bool = False,
                       limit: int = 200, text: str = None, since: int = None,
-                      until: int = None, exclude_flagged: bool = False) -> list[sqlite3.Row]:
+                      until: int = None, exclude_flagged: bool = False,
+                      label_exact: bool = False) -> list[sqlite3.Row]:
         """Metadata-oriented email listing for the web UI (body excluded for size).
         `text` is a case-insensitive substring match on subject/body; when given, each
-        row also carries a short `snippet` of body text around the first match."""
+        row also carries a short `snippet` of body text around the first match.
+        `label` is a substring match unless label_exact (UI dropdowns pass exact labels, so
+        'Economist' doesn't also pull in 'Economist/Drum Tower')."""
         where, params = self._email_where(label, flagged_only, text, since, until,
-                                          exclude_flagged)
+                                          exclude_flagged, label_exact)
         snippet = ""
         snippet_params = ()
         if text:
@@ -121,16 +124,19 @@ class DatabaseManager:
 
     def count_matching_emails(self, label: str = None, flagged_only: bool = False,
                               text: str = None, since: int = None, until: int = None,
-                              exclude_flagged: bool = False) -> int:
+                              exclude_flagged: bool = False, label_exact: bool = False) -> int:
         where, params = self._email_where(label, flagged_only, text, since, until,
-                                          exclude_flagged)
+                                          exclude_flagged, label_exact)
         return self.conn.execute("SELECT COUNT(*) FROM emails" + where, params).fetchone()[0]
 
     @staticmethod
     def _email_where(label=None, flagged_only=False, text=None, since=None, until=None,
-                     exclude_flagged=False):
+                     exclude_flagged=False, label_exact=False):
         clauses, params = [], []
-        if label:
+        if label and label_exact:
+            clauses.append("label = ?")
+            params.append(label)
+        elif label:
             clauses.append("label LIKE ?")
             params.append(f"%{label}%")
         if flagged_only:
@@ -158,6 +164,15 @@ class DatabaseManager:
     def email_labels(self) -> list[sqlite3.Row]:
         return self.conn.execute(
             "SELECT label, COUNT(*) AS n FROM emails GROUP BY label ORDER BY n DESC"
+        ).fetchall()
+
+    def label_stats(self) -> list[sqlite3.Row]:
+        """Per-label overview: emails, injection-flagged emails, first/last timestamp."""
+        return self.conn.execute(
+            "SELECT label, COUNT(*) AS n, "
+            "SUM(CASE WHEN COALESCE(injection_flags, '') <> '' THEN 1 ELSE 0 END) AS flagged, "
+            "MIN(NULLIF(timestamp, 0)) AS first_ts, MAX(timestamp) AS last_ts "
+            "FROM emails GROUP BY label ORDER BY n DESC"
         ).fetchall()
 
     def count_emails(self) -> int:

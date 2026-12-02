@@ -25,3 +25,8 @@ api_key = "ABcdEfG1aBc-1A23bcdEfHIj_KLmn45OPqRsTuVwX"
 host = "imap.gmail.com"
 sender = "exam@ple.com"
 password = "abcd efgh ijkl mnop"
+
+[web]
+# Which signed-in Google account the "original email" links open. Defaults to [imap]/[oauth]
+# sender (passed as ?authuser=<address>). Set a /mail/u/N index (e.g. "1") only if that fails.
+# gmail_account = "you@gmail.com"

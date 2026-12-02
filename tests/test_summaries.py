@@ -206,8 +206,23 @@ class TestQueryHelpers(unittest.TestCase):
                       "urls": ["http://a"], "email_subject": "sub",
                       "published_ts": 1790910579, "message_id": "<abc@x>"})
         self.assertIn("rfc822msgid:", out["source_email_link"])
-        self.assertIn("%3Cabc%40x%3E", out["source_email_link"])  # url-encoded <abc@x>
+        self.assertIn("rfc822msgid:abc%40x", out["source_email_link"])  # brackets stripped
+        self.assertNotIn("%3C", out["source_email_link"])
         self.assertRegex(out["date"], r"\d{4}-\d{2}-\d{2}")
+
+    def test_gmail_link_pins_account(self):
+        link = q.gmail_link("<abc@x>", "me@gmail.com")
+        self.assertEqual(link, "https://mail.google.com/mail/?authuser=me@gmail.com#search/rfc822msgid:abc%40x")
+        self.assertEqual(q.gmail_link("abc@x", "1"), "https://mail.google.com/mail/u/1/#search/rfc822msgid:abc%40x")
+        self.assertEqual(q.gmail_link("abc@x"), "https://mail.google.com/mail/#search/rfc822msgid:abc%40x")
+        self.assertEqual(q.gmail_link("<>", "me@gmail.com"), "")
+
+    def test_gmail_account_from_config(self):
+        self.assertEqual(q.gmail_account({"imap": {"sender": "a@g.com"}, "oauth": {"sender": "b@g.com"}}), "a@g.com")
+        self.assertEqual(q.gmail_account({"oauth": {"sender": "b@g.com"}}), "b@g.com")
+        self.assertEqual(q.gmail_account({"web": {"gmail_account": 1}, "imap": {"sender": "a@g.com"}}), "1")
+        self.assertEqual(q.gmail_account({}), "")
+        self.assertEqual(q.gmail_account(None), "")
 
     def test_fmt_no_message_id(self):
         out = q._fmt({"title": "t", "summary": "s", "label": "L", "published_ts": 0,
@@ -425,6 +440,42 @@ class TestLedgerRetry(unittest.TestCase):
         self.db.record_email('<m@x>', 'L', 0, status='errored')
         self.db.record_email('<m@x>', 'L', 3)
         self.assertTrue(self.db.is_summarized('<m@x>', 'L'))
+
+
+class TestStoreResponse(unittest.TestCase):
+    """A truncated/unparseable extractor reply must not be ledgered as ok-with-0."""
+    ROW = {'message_id': '<m@x>', 'label': 'L', 'sender': 's', 'subject': 'Subj',
+           'timestamp': 1, 'injection_flags': ''}
+
+    def setUp(self):
+        self.db = SummaryDB(':memory:')
+        self.db.init_db()
+
+    def tearDown(self):
+        self.db.close()
+
+    def _msg(self, text, stop='end_turn'):
+        return SimpleNamespace(stop_reason=stop, content=[SimpleNamespace(type='text', text=text)])
+
+    def _status(self):
+        return self.db.conn.execute("SELECT status FROM summarized_emails").fetchone()[0]
+
+    def test_ok_response_stored(self):
+        body = '{"stories": [{"title": "T", "summary": "S", "category": "other", ' \
+               '"keywords": [], "urls": []}]}'
+        self.assertEqual(ex._store_response(self.db, self.ROW, self._msg(body), 'm'), 1)
+        self.assertTrue(self.db.is_summarized('<m@x>', 'L'))
+
+    def test_truncated_is_retried(self):
+        msg = self._msg('{"stories": [{"title": "T", "summ', stop='max_tokens')
+        self.assertIsNone(ex._store_response(self.db, self.ROW, msg, 'm'))
+        self.assertEqual(self._status(), 'truncated')
+        self.assertFalse(self.db.is_summarized('<m@x>', 'L'))
+
+    def test_unparseable_is_retried(self):
+        self.assertIsNone(ex._store_response(self.db, self.ROW, self._msg('not json'), 'm'))
+        self.assertEqual(self._status(), 'unparsed')
+        self.assertFalse(self.db.is_summarized('<m@x>', 'L'))
 
 
 class TestEmailSearch(unittest.TestCase):
