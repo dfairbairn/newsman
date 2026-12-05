@@ -3,4 +3,4 @@
 Bump this (and add a CHANGELOG.md entry) when cutting a release; pyproject.toml, every
 CLI's --version flag, the web UI header and /api/stats all read it from here.
 """
-__version__ = "0.1.0"
+__version__ = "0.2.0"

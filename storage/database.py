@@ -174,6 +174,11 @@ class DatabaseManager:
             "SELECT * FROM emails WHERE id = ?", (int(email_id),)
         ).fetchone()
 
+    def get_email_by_message_id(self, message_id: str, label: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM emails WHERE message_id = ? AND label = ? LIMIT 1", (message_id, label)
+        ).fetchone()
+
     def email_labels(self) -> list[sqlite3.Row]:
         return self.conn.execute(
             "SELECT label, COUNT(*) AS n FROM emails GROUP BY label ORDER BY n DESC"

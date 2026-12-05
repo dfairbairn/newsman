@@ -70,6 +70,16 @@ CREATE VIRTUAL TABLE IF NOT EXISTS stories_fts
     USING fts5(title, summary, keywords, story_id UNINDEXED);
 """
 
+# Columns added after the first schema; init_db() ALTERs them in. JSON arrays (TEXT).
+_ADDED_COLUMNS = {
+    'regions': "TEXT DEFAULT '[]'",
+    'topics': "TEXT DEFAULT '[]'",
+    'devices': "TEXT DEFAULT '[]'",
+    'attack_methods': "TEXT DEFAULT '[]'",
+    'prompt_version': "TEXT DEFAULT ''",
+}
+_JSON_LIST_COLUMNS = ('urls', 'regions', 'topics', 'devices', 'attack_methods')
+
 INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_story_keywords ON story_keywords(keyword)",
     "CREATE INDEX IF NOT EXISTS idx_stories_label ON stories(label)",
@@ -90,6 +100,10 @@ class SummaryDB:
         self.conn.execute(CREATE_LEDGER)
         self.conn.execute(CREATE_QUARANTINE)
         self.conn.execute(CREATE_FTS)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(stories)")}
+        for col, decl in _ADDED_COLUMNS.items():
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE stories ADD COLUMN {col} {decl}")
         for stmt in INDEXES:
             self.conn.execute(stmt)
         self.conn.commit()
@@ -97,25 +111,33 @@ class SummaryDB:
     # ---- writes -------------------------------------------------------------
     def add_story(self, story: Story, *, message_id: str, label: str, sender: str = '',
                   email_subject: str = '', published_ts: int = 0,
-                  injection_flags: str = '', model: str = '') -> int:
-        """Insert one story plus its keywords and FTS row. Returns the story id."""
+                  injection_flags: str = '', model: str = '', prompt_version: str = '') -> int:
+        """Insert one story plus its tags and FTS row. Returns the story id. Tags are the
+        model's keywords plus the cyber facets (devices, attack methods), so a tag search
+        finds e.g. 'VPN appliances'; region and topic words go into the full-text index, so a
+        text search for 'asia' or 'economics' finds tagged stories too."""
         cur = self.conn.execute(
             "INSERT INTO stories (message_id, label, sender, email_subject, published_ts, "
-            "title, summary, category, urls, injection_flags, model, extracted_ts) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "title, summary, category, urls, injection_flags, model, extracted_ts, "
+            "regions, topics, devices, attack_methods, prompt_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (message_id, label, sender, email_subject, published_ts, story.title,
              story.summary, story.category, json.dumps(story.urls), injection_flags,
-             model, int(time.time())),
+             model, int(time.time()), json.dumps(story.regions), json.dumps(story.topics),
+             json.dumps(story.devices), json.dumps(story.attack_methods), prompt_version),
         )
         story_id = cur.lastrowid
-        for kw in story.keywords:
+        tags = story.all_tags()
+        for kw in tags:
             self.conn.execute(
                 "INSERT INTO story_keywords (story_id, keyword) VALUES (?, ?)",
                 (story_id, kw),
             )
         self.conn.execute(
             "INSERT INTO stories_fts (title, summary, keywords, story_id) VALUES (?, ?, ?, ?)",
-            (story.title, story.summary, ' '.join(story.keywords), story_id),
+            (story.title, story.summary,
+             ' '.join([*tags, *(r.replace('-', ' ') for r in story.regions if r != 'global'),
+                       *story.topics]), story_id),
         )
         self.conn.commit()
         return story_id
@@ -164,8 +186,13 @@ class SummaryDB:
 
     # ---- reads (used by the query tools) ------------------------------------
     def _where(self, text=None, label=None, category=None, keyword=None, since=None, until=None,
-               label_exact=False):
+               label_exact=False, region=None, topic=None):
         clauses, params = [], []
+        # regions/topics are JSON arrays of enum values: match the quoted value exactly.
+        for col, val in (('regions', region), ('topics', topic)):
+            if val:
+                clauses.append(f"s.{col} LIKE ?")
+                params.append('%' + json.dumps(str(val)) + '%')
         if text:
             # Quote each token so FTS5 treats operator-like characters as literals
             # (implicit AND between tokens); robust to arbitrary model/user input.
@@ -199,8 +226,10 @@ class SummaryDB:
         return where, params
 
     def search_stories(self, text=None, label=None, category=None, keyword=None,
-                       since=None, until=None, limit=50, label_exact=False) -> list[dict]:
-        where, params = self._where(text, label, category, keyword, since, until, label_exact)
+                       since=None, until=None, limit=50, label_exact=False,
+                       region=None, topic=None) -> list[dict]:
+        where, params = self._where(text, label, category, keyword, since, until, label_exact,
+                                    region, topic)
         rows = self.conn.execute(
             f"SELECT s.* FROM stories s{where} ORDER BY s.published_ts DESC LIMIT ?",
             (*params, int(limit)),
@@ -208,8 +237,9 @@ class SummaryDB:
         return [self._row_to_dict(r) for r in rows]
 
     def count_stories(self, text=None, label=None, category=None, keyword=None,
-                      since=None, until=None, label_exact=False) -> int:
-        where, params = self._where(text, label, category, keyword, since, until, label_exact)
+                      since=None, until=None, label_exact=False, region=None, topic=None) -> int:
+        where, params = self._where(text, label, category, keyword, since, until, label_exact,
+                                    region, topic)
         return self.conn.execute(
             f"SELECT COUNT(*) FROM stories s{where}", params
         ).fetchone()[0]
@@ -259,11 +289,36 @@ class SummaryDB:
     @staticmethod
     def _row_to_dict(r: sqlite3.Row) -> dict:
         d = dict(r)
-        try:
-            d["urls"] = json.loads(d.get("urls") or "[]")
-        except (TypeError, ValueError):
-            d["urls"] = []
+        for col in _JSON_LIST_COLUMNS:
+            try:
+                v = json.loads(d.get(col) or "[]")
+                d[col] = v if isinstance(v, list) else []
+            except (TypeError, ValueError):
+                d[col] = []
         return d
+
+    def facet_counts(self, column: str) -> dict:
+        """{value: stories} for a JSON-list column (regions/topics). Untagged stories
+        (extracted before v0.2.0) are simply absent."""
+        if column not in ('regions', 'topics'):
+            raise ValueError(column)
+        out: dict = {}
+        for (raw,) in self.conn.execute(f"SELECT {column} FROM stories WHERE {column} NOT IN ('', '[]')"):
+            try:
+                for v in json.loads(raw):
+                    out[v] = out.get(v, 0) + 1
+            except (TypeError, ValueError):
+                continue
+        return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+    def get_story(self, story_id: int) -> dict | None:
+        r = self.conn.execute("SELECT * FROM stories WHERE id = ?", (int(story_id),)).fetchone()
+        return self._row_to_dict(r) if r else None
+
+    def stories_for_email(self, message_id: str, label: str) -> list[dict]:
+        return [self._row_to_dict(r) for r in self.conn.execute(
+            "SELECT * FROM stories WHERE message_id = ? AND label = ? ORDER BY id",
+            (message_id, label))]
 
     def close(self):
         self.conn.close()

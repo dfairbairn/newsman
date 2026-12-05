@@ -1,0 +1,67 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="hero">
+  <h1>Your newsletters, distilled.</h1>
+  <p class="lede">Every story from the newsletters you follow, summarized, tagged and searchable in one place.</p>
+  <form class="bigsearch" action="/browse" method="get">
+    <input name="text" placeholder="Search stories, e.g. ransomware, Taiwan, interest rates" aria-label="Search stories" autofocus>
+    <button>Search</button>
+  </form>
+  <p class="statline" id="statline">&nbsp;</p>
+</section>
+
+<section class="section">
+  <h2>Browse by topic</h2>
+  <div class="pills" id="topics"><span class="muted">loading…</span></div>
+</section>
+
+<section class="section">
+  <h2>Browse by region</h2>
+  <div class="pills" id="regions"><span class="muted">loading…</span></div>
+  <p class="note" id="facet-note"></p>
+</section>
+
+<section class="section">
+  <h2>Latest stories <a href="/browse">see all →</a></h2>
+  <div id="latest"><p class="muted">loading…</p></div>
+</section>
+
+<section class="section">
+  <h2>Newsletters <a href="/browse?tab=overview">details →</a></h2>
+  <div class="grid" id="newsletters"></div>
+</section>
+
+<section class="section">
+  <div class="callout">
+    <div><b>Have a question?</b> <span class="muted">Ask the AI. It searches the archive for you and answers with links to the stories it used.</span></div>
+    <a class="btn" href="/ask">Ask the AI →</a>
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>
+async function initHome(){
+  const [ov, fa, latest] = await Promise.all([
+    jget('/api/overview'), jget('/api/facets'), jget('/api/stories?limit=6')]);
+  const T = ov.totals;
+  $('#statline').innerHTML = `${fmt(T.stories)} stories from ${fmt(T.labels)} newsletters · last updated ${esc(T.last_email)}`;
+  const topicPills = Object.entries(fa.topics);
+  $('#topics').innerHTML = topicPills.length
+    ? topicPills.map(([t, n]) => `<a class="pill" href="${browseUrl({topic: t})}">${esc(cap(t))}<small>${fmt(n)}</small></a>`).join('')
+    : Object.entries(fa.categories).map(([c, n]) => `<a class="pill" href="${browseUrl({category: c})}">${esc(c)}<small>${fmt(n)}</small></a>`).join('');
+  const regionPills = Object.entries(fa.regions);
+  $('#regions').innerHTML = regionPills.length
+    ? regionPills.map(([g, n]) => `<a class="pill" href="${browseUrl({region: g})}">${esc(regionName(g))}<small>${fmt(n)}</small></a>`).join('')
+    : '<span class="muted">No stories have region tags yet.</span>';
+  if (fa.tagged_stories < fa.stories)
+    $('#facet-note').textContent = `Topic and region tags cover the ${fmt(fa.tagged_stories)} stories summarized since v0.2.0; older stories are searchable by text and tags.`;
+  $('#latest').innerHTML = latest.map(storyCard).join('') || '<p class="muted">No stories yet.</p>';
+  $('#newsletters').innerHTML = ov.labels.filter(l => l.emails).map(l => `
+    <a class="tile" href="${browseUrl(l.stories ? {label: l.label, label_exact: '1'} : {tab: 'emails', label: l.label})}">
+      ${labelParts(l.label).group ? `<i>${esc(labelParts(l.label).group)}</i>` : ''}<b>${esc(labelParts(l.label).name)}</b>
+      <span>${l.stories ? fmt(l.stories) + ' stories' : fmt(l.emails) + ' emails (not yet summarized)'} · latest ${esc(l.last)}</span>
+    </a>`).join('');
+}
+initHome();
+</script>
+{% endblock %}

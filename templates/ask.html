@@ -1,0 +1,106 @@
+{% extends 'base.html' %}
+{% block title %}Ask the AI · Newsman{% endblock %}
+{% block content %}
+<h1 style="margin:6px 0 4px">Ask the AI</h1>
+<p class="muted" style="margin:0 0 18px">Ask a question in plain English. Claude searches the archive (stories, and the text of
+  emails not yet summarized), then answers with links to what it used.</p>
+
+{% if not ask_enabled %}
+<div class="disabled"><b>Asking is switched off on this server for now.</b> You can still
+  <a href="/browse">search and browse every story</a>.</div>
+{% endif %}
+
+<form class="askbox" id="ask-form">
+  <textarea name="q" id="q" placeholder="e.g. Which ransomware groups were most active this month, and who did they hit?"
+    {{ 'disabled' if not ask_enabled }}></textarea>
+  <div style="display:flex; gap:12px; align-items:center; margin-top:10px; flex-wrap:wrap">
+    <button id="ask-btn" {{ 'disabled' if not ask_enabled }}>Ask</button>
+    <span class="note">Takes up to a minute. Each question uses paid AI credit; answers can vary between runs.</span>
+  </div>
+  <div class="examples">
+    <span class="note">Try:</span>
+    <a href="/ask?q=What+were+the+biggest+cyber+incidents+in+the+last+30+days%3F">Biggest cyber incidents this month</a>
+    <a href="/ask?q=Summarize+recent+news+about+China+and+Taiwan">China and Taiwan, lately</a>
+    <a href="/ask?q=Which+newsletters+cover+AI+security%2C+and+what+have+they+said+recently%3F">Who covers AI security?</a>
+    <a href="/ask?q=What+happened+in+the+world+economy+this+week%3F">The world economy this week</a>
+  </div>
+</form>
+
+<div id="answer" class="answer" style="display:none"></div>
+
+<section class="history" id="history-wrap" style="display:none">
+  <h2 style="font-size:20px">Your recent questions <button class="ghost" style="font-size:13px; padding:3px 10px" id="clear-hist">clear</button></h2>
+  <div id="history"></div>
+  <p class="note">Saved in this browser only. Opening one shows the saved answer; press Ask to run it again.</p>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>
+const ASK_ENABLED = {{ 'true' if ask_enabled else 'false' }};
+const HKEY = 'newsman.ask.history';
+const hist = () => { try { return JSON.parse(localStorage.getItem(HKEY) || '[]'); } catch { return []; } };
+function saveHist(q, answer){
+  const h = hist().filter(x => x.q !== q);
+  h.unshift({q, answer, ts: Date.now()});
+  localStorage.setItem(HKEY, JSON.stringify(h.slice(0, 25)));
+  renderHist();
+}
+function renderHist(){
+  const h = hist();
+  $('#history-wrap').style.display = h.length ? '' : 'none';
+  $('#history').innerHTML = h.map(x => `<a href="/ask?${new URLSearchParams({q: x.q})}">${esc(x.q)}
+    <span class="note"> · ${new Date(x.ts).toLocaleString()}</span></a>`).join('');
+}
+
+function showAnswer(q, html, cached){
+  const a = $('#answer');
+  a.style.display = '';
+  a.innerHTML = `<p class="q">${esc(q)}</p>${html}`
+    + (cached ? `<p class="note">Saved answer from earlier.${ASK_ENABLED ? ' Press Ask to run it again.' : ''}</p>` : '');
+}
+
+async function run(q){
+  showAnswer(q, '<p class="spin">Searching the archive and writing an answer…</p>');
+  $('#ask-btn').disabled = true;
+  try {
+    const r = await fetch('/api/query', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({question: q})});
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { showAnswer(q, `<p class="muted">Sorry, that didn't work: ${esc(d.error || r.status)}</p>`); return; }
+    showAnswer(q, miniMarkdown(d.answer || ''));
+    saveHist(q, d.answer || '');
+  } finally { $('#ask-btn').disabled = !ASK_ENABLED; }
+}
+
+// The URL holds the question, so pages can be bookmarked and back/forward works.
+// Opening a URL never spends credit by itself: it shows a saved answer or pre-fills the box.
+function route(){
+  const q = new URLSearchParams(location.search).get('q') || '';
+  $('#q').value = q;
+  const saved = hist().find(x => x.q === q);
+  if (q && saved) showAnswer(q, miniMarkdown(saved.answer), true);
+  else $('#answer').style.display = 'none';
+}
+
+$('#ask-form').addEventListener('submit', ev => {
+  ev.preventDefault();
+  const q = $('#q').value.trim();
+  if (!q || !ASK_ENABLED) return;
+  history.pushState(null, '', '/ask?' + new URLSearchParams({q}));
+  run(q);
+});
+$('#q').addEventListener('keydown', ev => { if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) $('#ask-form').requestSubmit(); });
+$('#clear-hist').addEventListener('click', () => { localStorage.removeItem(HKEY); renderHist(); });
+document.addEventListener('click', ev => {
+  const a = ev.target.closest('a[href^="/ask?"]');
+  if (!a || ev.metaKey || ev.ctrlKey) return;
+  ev.preventDefault();
+  history.pushState(null, '', a.getAttribute('href'));
+  route();
+  $('#q').focus();
+});
+window.addEventListener('popstate', route);
+renderHist();
+route();
+</script>
+{% endblock %}

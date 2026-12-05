@@ -21,7 +21,9 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from storage.database import DatabaseManager, DB_PATH as EMAILS_DB_PATH
 from summaries.db import SummaryDB, DB_PATH as SUMMARIES_DB_PATH, build_coverage, day_end, day_start
 from summaries.models import Category
+from summaries.extract import REGIONS, TOPICS
 from summaries.query import gmail_account, gmail_link
+from summaries.source import find_source
 from typing import get_args
 
 from query_account import load_config, setup_logging
@@ -91,6 +93,10 @@ def _story_out(r: dict, account: str = '') -> dict:
         'date': datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d') if ts else '',
         'urls': _safe_urls(r.get('urls', [])),
         'keywords': r.get('keywords', []),
+        'regions': r.get('regions', []),
+        'topics': r.get('topics', []),
+        'devices': r.get('devices', []),
+        'attack_methods': r.get('attack_methods', []),
         'message_id': mid,
         'injection_flags': r.get('injection_flags', ''),
         'source_email_link': link,
@@ -145,9 +151,22 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
         db.init_db()
         return db
 
+    def page(template, **kw):
+        return render_template(template, version=__version__, categories=CATEGORIES,
+                               regions=REGIONS, topics=TOPICS,
+                               ask_enabled=app.config['ASK_ENABLED'], **kw)
+
     @app.route('/')
-    def index():
-        return render_template('index.html', categories=CATEGORIES, version=__version__)
+    def home():
+        return page('home.html', active='home')
+
+    @app.route('/browse')
+    def browse():
+        return page('browse.html', active='browse')
+
+    @app.route('/ask')
+    def ask_page():
+        return page('ask.html', active='ask')
 
     @app.route('/api/overview')
     def overview():
@@ -229,6 +248,8 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
                 since=day_start(request.args.get('since')),
                 until=day_end(request.args.get('until')),
                 label_exact=request.args.get('label_exact') == '1',
+                region=request.args.get('region') or None,
+                topic=request.args.get('topic') or None,
             )
             rows = s.search_stories(**filters, limit=_clamp_limit(request.args.get('limit'), 50, 500))
             kws = s.keywords_for(r['id'] for r in rows)
@@ -236,6 +257,47 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
                 r['keywords'] = kws.get(r['id'], [])
             return _with_total([_story_out(r, app.config['GMAIL_ACCOUNT']) for r in rows],
                                s.count_stories(**filters))
+        finally:
+            s.close()
+
+    @app.route('/api/stories/<int:story_id>/source')
+    def story_source(story_id):
+        """The passage(s) of the source email this story came from (see summaries/source.py)."""
+        s, e = sdb(), edb()
+        try:
+            story = s.get_story(story_id)
+            if not story:
+                abort(404)
+            sibs = s.stories_for_email(story['message_id'], story['label'])
+            kws = s.keywords_for([x['id'] for x in sibs] or [story_id])
+            for x in sibs:
+                x['keywords'] = kws.get(x['id'], [])
+            story['keywords'] = kws.get(story_id, [])
+            em = e.get_email_by_message_id(story['message_id'], story['label'])
+            if not em:
+                return jsonify({'story_id': story_id, 'mode': 'missing', 'passages': [],
+                                'email_id': None})
+            found = find_source(story, sibs, em['body'] or '')
+            return jsonify({'story_id': story_id, 'email_id': em['id'], 'subject': em['subject'],
+                            'newsletter': em['label'], 'date': _ts_date(em['timestamp']),
+                            'siblings': len(sibs), 'injection_flags': em['injection_flags'] or '',
+                            **found})
+        finally:
+            s.close()
+            e.close()
+
+    @app.route('/api/facets')
+    def facets():
+        """Story counts per region / topic / category (for the home page and filters)."""
+        s = sdb()
+        try:
+            cats = {r[0]: r[1] for r in s.conn.execute(
+                "SELECT category, COUNT(*) FROM stories GROUP BY category ORDER BY 2 DESC")}
+            tagged = s.conn.execute(
+                "SELECT COUNT(*) FROM stories WHERE regions NOT IN ('', '[]')").fetchone()[0]
+            return jsonify({'regions': s.facet_counts('regions'), 'topics': s.facet_counts('topics'),
+                            'categories': cats, 'tagged_stories': tagged,
+                            'stories': s.total_stories()})
         finally:
             s.close()
 

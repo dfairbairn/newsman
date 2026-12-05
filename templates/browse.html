@@ -1,0 +1,216 @@
+{% extends 'base.html' %}
+{% block title %}Browse · Newsman{% endblock %}
+{% block content %}
+<nav class="tabs">
+  <a href="/browse?tab=stories" data-tab="stories">Stories</a>
+  <a href="/browse?tab=emails" data-tab="emails">Emails</a>
+  <a href="/browse?tab=overview" data-tab="overview">Newsletters</a>
+</nav>
+
+<section id="panel-stories" class="panel">
+  <form class="filters" id="s-form">
+    <input name="text" placeholder="Search stories…" style="min-width:220px">
+    <input name="keyword" placeholder="tag">
+    <select name="topic"><option value="">any topic</option>
+      {% for t in topics %}<option value="{{t}}">{{ t|capitalize }}</option>{% endfor %}</select>
+    <select name="region"><option value="">any region</option>
+      {% for g in regions %}<option value="{{g}}">{{ g.replace('-', ' ')|title }}</option>{% endfor %}</select>
+    <select name="category"><option value="">any category</option>
+      {% for c in categories %}<option value="{{c}}">{{c}}</option>{% endfor %}</select>
+    <select name="label"><option value="">all newsletters</option></select>
+    <input name="since" type="date" title="from date">
+    <input name="until" type="date" title="to date">
+    <button>Search</button>
+    <a href="/browse?tab=stories" class="note">clear</a>
+  </form>
+  <details class="about"><summary>What does this search?</summary><ul>
+    <li><b>Stories</b> were written by Claude when emails were summarized: a title, a summary, tags, a category,
+        and (since v0.2.0) topics, regions and, for cyber stories, targets and attack methods.
+        <span id="scope-stories-n"></span></li>
+    <li><b>Search</b> matches words in a story's title, summary and tags (every word must match; words of 4+ letters
+        also match as prefixes, so "ransom" finds "ransomware").</li>
+    <li><b>Tag</b> matches part of any tag. Topic, region, category and newsletter are exact.</li>
+    <li>Nothing here calls the AI. Emails that haven't been summarized yet are only in the <a href="/browse?tab=emails">Emails</a> tab.</li>
+  </ul></details>
+  <div class="activefilters" id="s-active"></div>
+  <p class="count" id="stories-count"></p>
+  <div id="stories"></div>
+  <p id="s-more"></p>
+</section>
+
+<section id="panel-emails" class="panel">
+  <form class="filters" id="e-form">
+    <input name="text" placeholder="Search the full text of emails…" style="min-width:260px">
+    <select name="label"><option value="">all newsletters</option></select>
+    <label class="note"><input type="checkbox" name="flagged" value="1"> flagged only</label>
+    <button>Search</button>
+  </form>
+  <details class="about"><summary>What does this search?</summary><ul>
+    <li>The cleaned text of <b>every stored email</b>, summarized or not (<span id="scope-emails-n"></span>),
+        as a plain word match on subject and body. No AI and no tags.</li>
+    <li>The Stories column shows whether an email has been turned into stories yet.</li>
+  </ul></details>
+  <p class="count" id="emails-count"></p>
+  <table><thead><tr><th>Date</th><th>Newsletter</th><th>Subject</th><th>Stories</th></tr></thead>
+    <tbody id="emails"></tbody></table>
+  <div id="emailBody" style="display:none"></div>
+</section>
+
+<section id="panel-overview" class="panel">
+  <p id="ov-summary" class="count"></p>
+  <table id="ov-table"><thead><tr>
+    <th>Newsletter</th><th class="num">Emails</th><th class="num">Summarized</th><th>Coverage</th>
+    <th class="num">Stories</th><th class="num">Flagged</th><th>First</th><th>Latest</th>
+  </tr></thead><tbody></tbody><tfoot></tfoot></table>
+  <p class="note">Summarized emails have been turned into stories. Flagged emails matched a prompt-injection
+    check when they were stored; the AI's email search skips them.</p>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>
+const STORY_KEYS = ['text','keyword','topic','region','category','label','since','until'];
+const EMAIL_KEYS = ['text','label','flagged'];
+let OV = null, labelsLoaded = false;
+
+function params(){ return new URLSearchParams(location.search); }
+function nav(p, replace){
+  const url = '/browse?' + p;
+  replace ? history.replaceState(null, '', url) : history.pushState(null, '', url);
+  route();
+}
+
+async function route(){
+  const p = params();
+  const tab = p.get('tab') || (p.has('flagged') ? 'emails' : 'stories');
+  document.querySelectorAll('.tabs a').forEach(a => a.classList.toggle('active', a.dataset.tab === tab));
+  document.querySelectorAll('.panel').forEach(x => x.style.display = x.id === 'panel-' + tab ? '' : 'none');
+  await loadMeta();
+  if (tab === 'stories') return showStories(p);
+  if (tab === 'emails') return showEmails(p);
+  renderOverview();
+}
+
+async function loadMeta(){
+  if (labelsLoaded) return;
+  labelsLoaded = true;
+  const [ov, labels, el] = await Promise.all([jget('/api/overview'), jget('/api/labels'), jget('/api/email_labels')]);
+  OV = ov;
+  const T = ov.totals;
+  $('#scope-stories-n').innerHTML = `There are ${fmt(T.stories)} stories from ${fmt(T.summarized)} of the
+    ${fmt(T.emails)} stored emails (${pct(T.summarized, T.emails)}).`;
+  $('#scope-emails-n').textContent = `${fmt(T.emails)} emails`;
+  for (const l of labels) $('#s-form [name=label]').add(new Option(`${l.label} (${fmt(l.stories)})`, l.label));
+  for (const l of el) $('#e-form [name=label]').add(new Option(`${l.label} (${fmt(l.n)})`, l.label));
+}
+
+function fillForm(form, p, keys){
+  for (const k of keys){
+    const f = form.elements[k]; if (!f) continue;
+    if (f.type === 'checkbox') f.checked = p.get(k) === '1'; else f.value = p.get(k) || '';
+  }
+}
+function formParams(form, keys, tab){
+  const p = new URLSearchParams({tab});
+  for (const k of keys){
+    const f = form.elements[k];
+    const v = f.type === 'checkbox' ? (f.checked ? '1' : '') : f.value.trim();
+    if (v) p.set(k, v);
+  }
+  return p;
+}
+
+async function showStories(p){
+  fillForm($('#s-form'), p, STORY_KEYS);
+  const limit = parseInt(p.get('limit') || '30', 10);
+  const q = new URLSearchParams();
+  for (const k of STORY_KEYS) if (p.get(k)) q.set(k, p.get(k));
+  if (q.has('label')) q.set('label_exact', '1');     // newsletter filters are exact labels
+  q.set('limit', limit);
+  const labels = {text:'search', keyword:'tag', topic:'topic', region:'region', category:'category', label:'newsletter', since:'from', until:'to'};
+  $('#s-active').innerHTML = STORY_KEYS.filter(k => p.get(k)).map(k => {
+    const rest = new URLSearchParams(p); rest.delete(k); rest.delete('limit');
+    const v = k === 'region' ? regionName(p.get(k)) : p.get(k);
+    return `<a href="/browse?${rest}" title="remove this filter">${labels[k]}: ${esc(v)} ✕</a>`;
+  }).join('');
+  $('#stories').innerHTML = '<p class="spin">searching…</p>';
+  const {rows, total} = await jgetCounted('/api/stories?' + q);
+  $('#stories-count').textContent = total >= 0 ? `${fmt(total)} stor${total === 1 ? 'y' : 'ies'}` : '';
+  $('#stories').innerHTML = rows.length ? rows.map(storyCard).join('')
+    : `<p class="muted">No stories match. Unsummarized emails might still mention it:
+       <a href="/browse?${new URLSearchParams({tab:'emails', text: p.get('text') || p.get('keyword') || ''})}">search all emails</a>.</p>`;
+  const more = new URLSearchParams(p); more.set('limit', limit + 30);
+  $('#s-more').innerHTML = rows.length < total ? `<a class="btn ghost" href="/browse?${more}" data-nav>Show more</a>` : '';
+}
+
+async function showEmails(p){
+  fillForm($('#e-form'), p, EMAIL_KEYS);
+  const q = new URLSearchParams({limit: '100'});
+  if (p.get('text')) q.set('text', p.get('text'));
+  if (p.get('label')) { q.set('label', p.get('label')); q.set('label_exact', '1'); }
+  if (p.get('flagged')) q.set('flagged', '1');
+  const {rows, total} = await jgetCounted('/api/emails?' + q);
+  $('#emails-count').textContent = total > rows.length ? `Showing ${fmt(rows.length)} of ${fmt(total)} emails` : `${fmt(total)} emails`;
+  $('#emailBody').style.display = 'none';
+  $('#emails').innerHTML = rows.map(r => `
+    <tr class="click" data-email="${r.id}">
+      <td>${new Date((r.timestamp || 0) * 1000).toISOString().slice(0, 10)}</td>
+      <td>${esc(r.label)}</td>
+      <td>${esc(r.subject)} ${r.injection_flags ? '<span class="chip flag">⚠ flagged</span>' : ''}
+        ${r.snippet ? `<div class="note">…${esc(r.snippet)}…</div>` : ''}</td>
+      <td>${statusText(r)}</td>
+    </tr>`).join('') || '<tr><td colspan="4" class="muted">No emails match.</td></tr>';
+}
+
+function statusText(r){
+  if (r.summary_status === 'summarized') return `<span class="status-ok">${r.n_stories} stories</span>`;
+  if (r.summary_status === 'quarantined') return '<span class="status-q">held back (flagged)</span>';
+  if (r.summary_status === 'retry') return '<span class="status-no">will retry</span>';
+  return '<span class="status-no">not yet</span>';
+}
+
+async function viewEmail(id){
+  const d = await jget('/api/emails/' + id);
+  const b = $('#emailBody');
+  b.style.display = 'block';
+  b.innerHTML = `<h3 style="margin-top:0">${esc(d.subject)}</h3><p class="note">${esc(d.sender)} · ${esc(d.label)}`
+    + `${d.injection_flags ? ' · ⚠ ' + esc(d.injection_flags) : ''}</p>` + esc(d.body);
+  b.scrollIntoView({behavior:'smooth', block:'start'});
+}
+
+function renderOverview(){
+  const T = OV.totals;
+  $('#ov-summary').innerHTML = `${fmt(T.emails)} emails from ${T.labels} newsletters, latest ${esc(T.last_email)}.
+    ${fmt(T.summarized)} have been summarized into ${fmt(T.stories)} stories (${pct(T.summarized, T.emails)}).`;
+  $('#ov-table tbody').innerHTML = OV.labels.map(l => `<tr>
+    <td><a href="${browseUrl(l.stories ? {label: l.label} : {tab: 'emails', label: l.label})}">${esc(l.label)}</a></td>
+    <td class="num"><a href="${browseUrl({tab: 'emails', label: l.label})}">${fmt(l.emails)}</a></td>
+    <td class="num">${fmt(l.summarized)}</td>
+    <td><div class="bar" title="${pct(l.summarized, l.emails)}"><div style="width:${l.emails ? 100 * l.summarized / l.emails : 0}%"></div></div></td>
+    <td class="num">${fmt(l.stories)}</td><td class="num">${fmt(l.flagged)}</td>
+    <td>${esc(l.first)}</td><td>${esc(l.last)}</td></tr>`).join('');
+  $('#ov-table tfoot').innerHTML = `<tr><td>Total</td><td class="num">${fmt(T.emails)}</td><td class="num">${fmt(T.summarized)}</td>
+    <td>${pct(T.summarized, T.emails)}</td><td class="num">${fmt(T.stories)}</td><td class="num">${fmt(T.flagged)}</td><td></td><td>${esc(T.last_email)}</td></tr>`;
+}
+
+$('#s-form').addEventListener('submit', ev => { ev.preventDefault(); nav(formParams($('#s-form'), STORY_KEYS, 'stories')); });
+$('#e-form').addEventListener('submit', ev => { ev.preventDefault(); nav(formParams($('#e-form'), EMAIL_KEYS, 'emails')); });
+$('#s-form [name=label]').addEventListener('change', () => $('#s-form').requestSubmit());
+for (const n of ['topic', 'region', 'category']) $('#s-form [name=' + n + ']').addEventListener('change', () => $('#s-form').requestSubmit());
+$('#e-form [name=label]').addEventListener('change', () => $('#e-form').requestSubmit());
+
+// In-page navigation for links to /browse (tabs, tags, regions, filters): no full reload.
+document.addEventListener('click', ev => {
+  const row = ev.target.closest('tr[data-email]');
+  if (row) return viewEmail(row.dataset.email);
+  const a = ev.target.closest('a[href^="/browse"]');
+  if (!a || ev.metaKey || ev.ctrlKey || ev.shiftKey || a.target) return;
+  ev.preventDefault();
+  const p = new URL(a.href).searchParams;
+  p.delete('label_exact');
+  nav(p);
+  if (!a.hasAttribute('data-nav')) window.scrollTo({top: 0});
+});
+window.addEventListener('popstate', route);
+route();
+</script>
+{% endblock %}

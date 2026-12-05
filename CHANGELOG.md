@@ -3,7 +3,39 @@
 All notable changes to newsman. Versions follow [Semantic Versioning](https://semver.org/);
 the version lives in `version.py`.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-04
+
+### Added
+- **New web front end.** A plain-language home page (search box, browse by topic and region,
+  latest stories, newsletter tiles), a Browse page (Stories / Emails / Newsletters tabs whose state
+  lives in the URL, so filters, tags and the back button work and views can be bookmarked) and a
+  standalone **Ask the AI** page (`/ask?q=…` URLs, example questions, clickable links in answers,
+  recent questions kept in the browser so back/forward never re-spends credit). Shared
+  `static/style.css` + `static/app.js`; light theme with automatic dark mode; works on phones.
+- **Source text per story.** Each story card has an expandable "Show the source text from the
+  email" panel (`/api/stories/<id>/source`). `summaries/source.py` finds the paragraph(s) the story
+  came from with no API call, by scoring every story of that email against every paragraph; a
+  single-story email shows its whole text. "Show the whole email" expands to the full body.
+- **Story tagging (extraction prompt v2).** Every story gets `regions` (global, north-america,
+  latin-america, europe, middle-east, africa, asia, oceania) and `topics` (politics, economics,
+  business, international, science, technology, security, arts, culture). Cybersecurity stories
+  always get `devices` (targeted device/platform types) and `attack_methods` (the attack CONOP);
+  both are also stored as tags. `?region=` / `?topic=` filters, `/api/facets`, and
+  `stories.prompt_version`. Old databases migrate in place.
+- `[web].ask_enabled` is surfaced on the Ask page.
+
+### Changed
+- Extraction skips house promotions (app downloads, personalised-recommendation features,
+  subscription and newsletter sign-ups, quizzes and crosswords, events, courses, sponsor ads) in
+  both the counter and the extractor, while keeping headlines that point to specific articles
+  ("Editor's picks"). On 16 World in Brief emails: promotional stories 11 -> 0.
+- Extractor `max_tokens` 16k -> 64k (a 101-item Risky Bulletin truncated at 16k with the new
+  fields); the `--sync` path streams.
+- The `--sync` extractor retries a failed email once and then skips it without a ledger row, so one
+  network error no longer ends the run.
+- Story cards show the old category only when it adds something beyond the topics.
+
+### Also in 0.2.0: deploy, auth, link-preserving re-ingest, IMAP and UI work (2026-11-30 to 12-02)
 
 ### Added (2026-12-02)
 - Web UI: optional HTTP Basic auth (`[web].auth_user` + `auth_password_hash`, `--hash-password`),
