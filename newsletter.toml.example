@@ -30,3 +30,7 @@ password = "abcd efgh ijkl mnop"
 # Which signed-in Google account the "original email" links open. Defaults to [imap]/[oauth]
 # sender (passed as ?authuser=<address>). Set a /mail/u/N index (e.g. "1") only if that fails.
 # gmail_account = "you@gmail.com"
+# HTTP Basic auth for the web UI (required when exposed beyond localhost; serve it behind HTTPS).
+# Generate the hash with: python webserver.py --hash-password
+# auth_user = "guest"
+# auth_password_hash = "scrypt:32768:8:1$..."

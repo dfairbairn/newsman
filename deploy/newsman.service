@@ -1,0 +1,19 @@
+[Unit]
+Description=newsman web UI (gunicorn, behind nginx on newsman.website)
+After=network.target
+
+[Service]
+User=newsman
+Group=newsman
+WorkingDirectory=/srv/newsman
+ExecStart=/srv/newsman/venv/bin/gunicorn --workers 2 --threads 4 --timeout 300 \
+    --bind 127.0.0.1:8095 --access-logfile - 'webserver:create_app()'
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/newsman/storage /srv/newsman/logs
+
+[Install]
+WantedBy=multi-user.target

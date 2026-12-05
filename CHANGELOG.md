@@ -5,6 +5,18 @@ the version lives in `version.py`.
 
 ## [Unreleased]
 
+### Added (2026-12-02)
+- Web UI: optional HTTP Basic auth (`[web].auth_user` + `auth_password_hash`, `--hash-password`),
+  and `[web].ask_enabled` to switch off the paid Ask endpoint.
+- `ingest --refresh` rewrites stored bodies and injection flags of already-ingested emails.
+- Ingest keeps content links inline as `text <url>`, decoding Substack redirects. Boilerplate links,
+  repeated links and opaque per-recipient trackers (Economist, beehiiv) are skipped.
+- `deploy/`: systemd unit, nginx vhost and install scripts for newsman.website.
+
+### Fixed (2026-12-02)
+- Tracking-param stripping removed any query param starting with `m`/`ref` (e.g. `?month=`).
+- The injection scanner ignores the inline link annotations, which otherwise false-flagged `exfiltration`.
+
 ### Fixed (IMAP robustness)
 - One unparseable or unstorable message no longer aborts the whole multi-label ingest. Failures
   are isolated per message and per label, logged as `FAILED`, and the CLI exits 1.

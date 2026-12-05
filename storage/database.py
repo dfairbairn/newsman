@@ -90,6 +90,19 @@ class DatabaseManager:
             injection_flags=email.injection_flags,
         )
 
+    def update_email_obj(self, email: Email) -> bool:
+        """Overwrite body + injection_flags of an already-stored (message_id, label) row
+        (ingest --refresh). Returns True if the row existed and changed."""
+        if not email.message_id:
+            return False
+        cur = self.conn.execute(
+            "UPDATE emails SET body = ?, injection_flags = ? "
+            "WHERE message_id = ? AND label = ? AND (body <> ? OR injection_flags <> ?)",
+            (email.body, email.injection_flags, email.message_id, email.label,
+             email.body, email.injection_flags))
+        self.conn.commit()
+        return cur.rowcount > 0
+
     def get_emails_by_label(self, label: str) -> list[sqlite3.Row]:
         cur = self.conn.execute(
             "SELECT * FROM emails WHERE label = ? ORDER BY timestamp DESC", (label,)

@@ -1,3 +1,5 @@
+import base64
+import json
 import logging
 import re
 from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
@@ -49,7 +51,10 @@ def strip_tracking_query_params(url: str) -> str:
         return "" if parsed.scheme else url
 
     qs = parse_qsl(parsed.query, keep_blank_values=True)
-    qs_filtered = [(k, v) for (k, v) in qs if not any(k.lower().startswith(tp) for tp in TRACKING_PARAMS)]
+    # utm_* by prefix; everything else exact (a bare startswith('m') used to drop any param
+    # beginning with m/ref, e.g. ?month= or ?referrer=).
+    qs_filtered = [(k, v) for (k, v) in qs
+                   if not (k.lower().startswith('utm_') or k.lower() in TRACKING_PARAMS)]
     new_q = urlencode(qs_filtered)
     new_parsed = parsed._replace(query=new_q)
     return urlunparse(new_parsed)
@@ -194,15 +199,68 @@ def sanitize_email(raw_body: str, allow_images: bool = False) -> str:
         return raw_body
 
 
+_BOILERPLATE_ANCHOR = re.compile(
+    r"(?i)unsubscribe|manage (your )?(subscription|preferences)|email preferences|"
+    r"update (your )?preferences|view (this )?(email )?in (your )?browser|read online|"
+    r"privacy policy|terms of (service|use)|^(share|subscribe|subscribe here|sign up|like|"
+    r"comment|restack|forward|twitter|x|facebook|linkedin|instagram|youtube|bluesky|threads)$|"
+    r"app store|google play|download the app")
+
+
+# Click-trackers whose tokens are long, opaque and per-recipient: inlining them doubles or
+# triples the body (Economist, beehiiv) with nothing the extractor can use, so skip them.
+_OPAQUE_TRACKER_HOSTS = ("click.e.economist.com", "link.mail.beehiiv.com",
+                         "email.beehiivstatus.com", "list-manage.com", "mailchi.mp")
+
+
+def _unwrap_url(href: str) -> str:
+    """Return a link target worth showing inline, or '' to skip it. Only http(s); Substack
+    /redirect/2/<base64 json> links are decoded offline (no request to the sender).
+    Other click-trackers (Ghost /r/, beehiiv, Economist) are opaque and kept as-is."""
+    href = (href or '').strip()
+    if not href.lower().startswith(('http://', 'https://')):
+        return ''
+    if '/redirect/2/' in href:
+        try:
+            seg = href.split('/redirect/2/', 1)[1].split('?')[0].split('.')[0]
+            target = json.loads(base64.urlsafe_b64decode(seg + '=' * (-len(seg) % 4))).get('e', '')
+            if target.lower().startswith(('http://', 'https://')):
+                href = target
+        except Exception:
+            pass
+    host = urlparse(href).netloc.lower()
+    if any(host == h or host.endswith('.' + h) for h in _OPAQUE_TRACKER_HOSTS):
+        return ''
+    return strip_tracking_query_params(href)
+
+
+def _inline_links(soup) -> None:
+    """Append each content link's target after its anchor text as ' <url>', so the stored
+    text (and the extractor) keeps source links. Skips boilerplate anchors, image-only
+    anchors, anchors whose text already is the URL, and repeats of an earlier URL."""
+    seen = set()
+    for a in soup.find_all('a', href=True):
+        text = a.get_text(' ', strip=True)
+        url = _unwrap_url(a['href'])
+        if not url or not text or _BOILERPLATE_ANCHOR.search(text) or url in seen:
+            continue
+        seen.add(url)
+        if text.rstrip('/') in url:
+            continue
+        a.append(f" <{url}>")
+
+
 _BLOCK_TAGS = ["p", "div", "li", "tr", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"]
 
 
-def html_to_structured_text(html: str) -> str:
+def html_to_structured_text(html: str, keep_links: bool = True) -> str:
     """Extract readable text while PRESERVING coarse structure: paragraph breaks and
     horizontal rules (`<hr>` -> a '---' line). This keeps the story boundaries that a
     'how many stories' counter and the extractor rely on, which the flat html_to_text
     (single-line) would erase — important for link-roundup / 'in other news' newsletters."""
     soup = BeautifulSoup(html, "html.parser")
+    if keep_links:
+        _inline_links(soup)
     for br in soup.find_all("br"):
         br.replace_with("\n")
     for hr in soup.find_all("hr"):
@@ -251,6 +309,14 @@ class PromptInjectionScanner:
     }
 
     _BASE64_RE = re.compile(r"[A-Za-z0-9+/]{200,}={0,2}")
+    # The ' <https://...>' link annotations html_to_structured_text adds are ours, not the
+    # sender's prose: mask them so "read the post <https://...>" doesn't trip `exfiltration`
+    # and long URL tokens don't look like base64 blobs.
+    _LINK_ANNOT_RE = re.compile(r"<https?://[^\s<>]+>")
+
+    @classmethod
+    def _mask_links(cls, text: str) -> str:
+        return cls._LINK_ANNOT_RE.sub("<link>", text)
     _CONTEXT = 48  # chars of surrounding context to capture around a match
 
     def __init__(self):
@@ -260,6 +326,7 @@ class PromptInjectionScanner:
         """Return a sorted list of indicator names found in text (empty if clean)."""
         if not text:
             return []
+        text = self._mask_links(text)
         hits = {name for name, rx in self._compiled.items() if rx.search(text)}
         # structural signals not expressed as a single regex over the final text:
         if _UNICODE_TAGS_RE.search(text):
@@ -281,6 +348,7 @@ class PromptInjectionScanner:
         so a reviewer can see WHY an email was flagged. Each item: {indicator, match, context}."""
         if not text:
             return []
+        text = self._mask_links(text)
         hits: list[dict] = []
         for name, rx in self._compiled.items():
             for m in rx.finditer(text):

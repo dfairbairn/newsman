@@ -303,7 +303,7 @@ class AccountQuery:
         return [self._parse(m, label) for m in self._fetch_raw(label, max_results=n)]
 
     def ingest(self, db, label=None, unread=False, since=None, max_results=None,
-               sanitize=True, mark_read=True, scanner=None) -> tuple[int, int]:
+               sanitize=True, mark_read=True, scanner=None, refresh=False) -> tuple[int, int]:
         """Fetch emails and store them via the DB. If label is None, ingest across all
         user labels. unread/since/max_results/mark_read are passed to the backend;
         bodies are sanitized to clean text unless sanitize=False, and scanned for
@@ -315,6 +315,7 @@ class AccountQuery:
         self.failed_messages (and, on imap, left unread so a later --unread run retries it)."""
         labels = [label] if label else self.user_labels()
         self.failed_labels, self.failed_messages = [], 0
+        self.refreshed = 0      # refresh=True: already-stored rows whose body/flags were rewritten
         # Backends with a separate mark step (imap) fetch non-destructively and mark only
         # what was stored; others (oauth) mark inside the fetch.
         defer_mark = mark_read and self._mark_read is not None
@@ -333,6 +334,8 @@ class AccountQuery:
                     email = self._parse(r, lbl)
                     if process_and_store(email, db, sanitize=sanitize, scanner=scanner):
                         inserted += 1
+                    elif refresh and db.update_email_obj(email):
+                        self.refreshed += 1
                     done.append(r)           # stored or already present: safe to mark read
                 except Exception as e:
                     self.failed_messages += 1
@@ -447,6 +450,9 @@ def main():
                           help="Cap messages per label (default: no cap)")
     p_ingest.add_argument('--keep-unread', action='store_true',
                           help="Do NOT mark fetched emails as read (default marks them read)")
+    p_ingest.add_argument('--refresh', action='store_true',
+                          help="Rewrite body + injection flags of already-stored emails "
+                               "(re-sanitize after a sanitizer change); use with --keep-unread")
     p_ingest.add_argument('--no-sanitize', action='store_true',
                           help="Store raw bodies without running the sanitizer")
     p_ingest.add_argument('-f', '--eml-file', default=None,
@@ -537,6 +543,8 @@ def _run_account_command(q, args):
         mode.append('keep-unread' if args.keep_unread else 'mark-read')
         if args.no_sanitize:
             mode.append('raw')
+        if args.refresh:
+            mode.append('refresh')
         logger.info("Ingesting [%s] (%s) ...", scope, ', '.join(mode))
 
         db = ensure_db()
@@ -545,10 +553,12 @@ def _run_account_command(q, args):
             inserted, total = q.ingest(
                 db, label=args.label, unread=args.unread, since=since,
                 max_results=args.count, sanitize=not args.no_sanitize,
-                mark_read=not args.keep_unread, scanner=scanner,
+                mark_read=not args.keep_unread, scanner=scanner, refresh=args.refresh,
             )
             logger.info("Done: %d new / %d fetched (skipped %d duplicate(s)); %d total in DB",
                         inserted, total, total - inserted, db.count_emails())
+            if args.refresh:
+                logger.info("Refreshed %d already-stored email(s)", q.refreshed)
         finally:
             db.close()
 

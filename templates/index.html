@@ -196,6 +196,10 @@ async function init(){
     (${fmt(T.not_summarized)} of them not summarized).`;
   $('#scope-ask-n').innerHTML = `Model: <b>${esc(ov.query_model || 'default')}</b>. Its email search skips the
     <b>${fmt(T.flagged)}</b> flagged emails, and its story tools see the same ${fmt(T.summarized)} summarized emails.`;
+  if (ov.ask_enabled === false){
+    $('#scope-ask-n').innerHTML = '<b>Disabled on this server</b> ([web].ask_enabled = false). Stories and Emails search still work.';
+    $('#panel-ask button').disabled = true; $('#q').disabled = true;
+  }
   renderOverview(ov);
   const labels = await jget('/api/labels');
   for (const l of labels) $('#s-label').add(new Option(`${l.label} (${l.stories})`, l.label));

@@ -424,3 +424,49 @@ class TestScopeAndCounts(WebBase):
         self.assertEqual(T['emails'], T['summarized'] + T['quarantined'] + T['not_summarized'])
         self.assertEqual(T['stories'], 2)
         self.assertEqual(T['keywords'], 3)
+
+
+class TestAuth(WebBase):
+    def setUp(self):
+        super().setUp()
+        import base64
+        from werkzeug.security import generate_password_hash
+        self.app = webserver.create_app(
+            summaries_db=self.spath, emails_db=self.epath,
+            config={'web': {'auth_user': 'guest',
+                            'auth_password_hash': generate_password_hash('mellon')}})
+        self.client = self.app.test_client()
+        self.hdr = lambda u, p: {'Authorization': 'Basic ' + base64.b64encode(f'{u}:{p}'.encode()).decode()}
+
+    def test_no_credentials_is_401_with_challenge(self):
+        for path in ('/', '/api/stats', '/api/emails'):
+            r = self.client.get(path)
+            self.assertEqual(r.status_code, 401, path)
+            self.assertIn('Basic', r.headers['WWW-Authenticate'])
+        self.assertEqual(self.client.post('/api/query', json={'question': 'x'}).status_code, 401)
+
+    def test_wrong_credentials_rejected(self):
+        self.assertEqual(self.client.get('/', headers=self.hdr('guest', 'nope')).status_code, 401)
+        self.assertEqual(self.client.get('/', headers=self.hdr('root', 'mellon')).status_code, 401)
+
+    def test_right_credentials_pass(self):
+        self.assertEqual(self.client.get('/', headers=self.hdr('guest', 'mellon')).status_code, 200)
+        self.assertEqual(self.client.get('/api/stats', headers=self.hdr('guest', 'mellon')).status_code, 200)
+
+    def test_half_configured_refuses_to_start(self):
+        with self.assertRaises(SystemExit):
+            webserver.create_app(summaries_db=self.spath, emails_db=self.epath,
+                                 config={'web': {'auth_user': 'guest'}})
+
+
+class TestAskToggle(WebBase):
+    def test_ask_disabled_returns_403_and_overview_says_so(self):
+        app = webserver.create_app(summaries_db=self.spath, emails_db=self.epath,
+                                   config={'llm': {'api_key': 'test'}, 'web': {'ask_enabled': False}})
+        c = app.test_client()
+        with mock.patch.object(webserver, '_run_nl_query') as run:
+            r = c.post('/api/query', json={'question': 'x'})
+        self.assertEqual(r.status_code, 403)
+        run.assert_not_called()
+        self.assertIs(c.get('/api/overview').get_json()['ask_enabled'], False)
+        self.assertIs(self.c.get('/api/overview').get_json()['ask_enabled'], True)

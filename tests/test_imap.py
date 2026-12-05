@@ -279,3 +279,21 @@ class TestArchiveNames(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestRefresh(unittest.TestCase):
+    def test_update_email_obj_rewrites_existing_row_only(self):
+        import tempfile, os
+        from storage.database import DatabaseManager
+        from storage.models import Email
+        d = tempfile.mkdtemp()
+        db = DatabaseManager(os.path.join(d, 'e.db')); db.init_db()
+        e = Email(subject='s', body='old', timestamp=1, sender='a', label='L', message_id='<1@x>')
+        db.insert_email_obj(e)
+        e.body = 'new'
+        self.assertTrue(db.update_email_obj(e))
+        self.assertFalse(db.update_email_obj(e))            # unchanged -> no-op
+        self.assertEqual(db.get_emails_by_label('L')[0]['body'], 'new')
+        other = Email(subject='s', body='x', timestamp=1, sender='a', label='L', message_id='<2@x>')
+        self.assertFalse(db.update_email_obj(other))        # not stored -> no insert
+        db.close()

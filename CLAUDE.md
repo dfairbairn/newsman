@@ -27,6 +27,7 @@ python query_account.py --backend imap ingest --since 3d         # last 3 days (
 python query_account.py --backend imap ingest --unread           # ALL unread, every label, no time limit
 python query_account.py --backend imap ingest --unread --keep-unread  # don't mark read (default marks read)
 python query_account.py --backend imap ingest -n 5 --no-sanitize # cap per label; store raw
+python query_account.py --backend imap ingest --since 800d --keep-unread --refresh  # re-sanitize stored bodies after a sanitizer change
 python query_account.py ingest <label> -f file.eml               # ingest a local .eml (no backend)
 python query_account.py ingest <label> -p file.pkl               # ingest a local pickle (no backend)
 
@@ -50,6 +51,8 @@ python -m summaries.db                   # create/validate storage/summaries.db
 
 python webserver.py                      # local web UI at http://127.0.0.1:5000 (-p/PORT env to override)
 python webserver.py -a                   # --all-interfaces (0.0.0.0); --host ADDR for one; --help for all
+python webserver.py --hash-password      # hash for [web].auth_password_hash (HTTP Basic auth when auth_user is set)
+# deployed copy: https://newsman.website (see deploy/README.md; Ask disabled there via [web].ask_enabled = false)
 
 python tools/smoke_web.py                # differential smoke test: real server vs direct SQL, on temp DB copies
 python tools/smoke_web.py --terms ransom mitm --ask "top 5 ransomware stories"   # + one live Ask AI call (paid)

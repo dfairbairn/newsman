@@ -9,11 +9,14 @@ Tests inject temp DB paths via create_app(...) and monkeypatch the NL query.
 """
 import argparse
 import datetime
+import getpass
+import hmac
 import ipaddress
 import logging
 import os
 
-from flask import Flask, abort, jsonify, render_template, request
+from flask import Flask, Response, abort, jsonify, render_template, request
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from storage.database import DatabaseManager, DB_PATH as EMAILS_DB_PATH
 from summaries.db import SummaryDB, DB_PATH as SUMMARIES_DB_PATH, build_coverage, day_end, day_start
@@ -94,12 +97,43 @@ def _story_out(r: dict, account: str = '') -> dict:
     }
 
 
+def auth_settings(cfg) -> tuple[str, str]:
+    """(user, password_hash) for HTTP Basic auth, from $NEWSMAN_WEB_USER /
+    $NEWSMAN_WEB_PASSWORD_HASH or [web].auth_user / auth_password_hash. ('', '') = no auth.
+    Generate a hash with `python webserver.py --hash-password`."""
+    web = (cfg or {}).get('web', {})
+    user = os.environ.get('NEWSMAN_WEB_USER') or web.get('auth_user', '')
+    pw_hash = os.environ.get('NEWSMAN_WEB_PASSWORD_HASH') or web.get('auth_password_hash', '')
+    if bool(user) != bool(pw_hash):
+        raise SystemExit("Web auth half-configured: set both auth_user and auth_password_hash.")
+    return user, pw_hash
+
+
 def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
     app = Flask(__name__)
+    cfg = config if config is not None else load_config()
+    app.config['AUTH_USER'], app.config['AUTH_HASH'] = auth_settings(cfg)
+    # [web].ask_enabled = false switches off the paid Ask (AI) endpoint (e.g. on a shared
+    # deployment) without removing the API key; the UI shows the tab as disabled.
+    app.config['ASK_ENABLED'] = bool((cfg or {}).get('web', {}).get('ask_enabled', True))
+
+    @app.before_request
+    def _require_auth():
+        user = app.config['AUTH_USER']
+        if not user:
+            return None
+        a = request.authorization
+        if (a and a.type == 'basic' and a.username is not None and a.password is not None
+                and hmac.compare_digest(a.username.encode(), user.encode())
+                and check_password_hash(app.config['AUTH_HASH'], a.password)):
+            return None
+        return Response('Authentication required.\n', 401,
+                        {'WWW-Authenticate': 'Basic realm="newsman", charset="UTF-8"'})
+
     app.config['SUMMARIES_DB'] = summaries_db or SUMMARIES_DB_PATH
     app.config['EMAILS_DB'] = emails_db or EMAILS_DB_PATH
     app.config['NL_CONFIG'] = config
-    app.config['GMAIL_ACCOUNT'] = gmail_account(config if config is not None else load_config())
+    app.config['GMAIL_ACCOUNT'] = gmail_account(cfg)
 
     def sdb() -> SummaryDB:
         db = SummaryDB(app.config['SUMMARIES_DB'])
@@ -151,6 +185,7 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
                     'last_email': max((l['last'] for l in labels), default=''),
                 },
                 'query_model': (cfg.get('llm', {}) or {}).get('query_model', ''),
+                'ask_enabled': app.config['ASK_ENABLED'],
             })
         finally:
             s.close()
@@ -206,6 +241,8 @@ def create_app(summaries_db=None, emails_db=None, config=None) -> Flask:
 
     @app.route('/api/query', methods=['POST'])
     def query():
+        if not app.config['ASK_ENABLED']:
+            return jsonify({'error': 'Ask (AI) is disabled on this server ([web].ask_enabled = false).'}), 403
         data = request.get_json(silent=True) or {}
         q = (data.get('question') or '').strip()
         if not q:
@@ -280,8 +317,10 @@ def build_parser():
                "  python webserver.py --port 8080\n"
                "  python webserver.py --all-interfaces    # listen on 0.0.0.0 (reachable from the LAN)\n"
                "  python webserver.py --host 192.168.1.20 # bind one specific interface\n\n"
-               "The UI has no authentication and exposes email bodies plus a paid LLM query\n"
-               "endpoint -- only bind beyond localhost on a network you trust.",
+               "Set [web].auth_user + auth_password_hash (see --hash-password) to require HTTP\n"
+               "Basic auth; without it the UI is open and exposes email bodies plus a paid LLM\n"
+               "query endpoint. Basic auth sends the password with every request, so expose it\n"
+               "only behind HTTPS (e.g. an nginx reverse proxy).",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--version', action='version', version=f"newsman {__version__}")
     host = p.add_mutually_exclusive_group()
@@ -295,6 +334,8 @@ def build_parser():
                    help=f"stories database (default: {os.path.relpath(SUMMARIES_DB_PATH)})")
     p.add_argument('--emails-db', default=EMAILS_DB_PATH,
                    help=f"emails database (default: {os.path.relpath(EMAILS_DB_PATH)})")
+    p.add_argument('--hash-password', action='store_true',
+                   help="prompt for a password, print its hash for [web].auth_password_hash, and exit")
     p.add_argument('--debug', action='store_true',
                    help="Flask debug mode (auto-reload + interactive debugger; never with --all-interfaces)")
     return p
@@ -303,6 +344,12 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.hash_password:
+        pw = getpass.getpass("Password: ")
+        if not pw or pw != getpass.getpass("Repeat: "):
+            raise SystemExit("Passwords empty or don't match.")
+        print(generate_password_hash(pw))
+        return
     if args.port is None:                      # resolve $PORT lazily so --help/--port never choke on it
         env = os.environ.get('PORT', '5000')
         try:
@@ -315,7 +362,9 @@ def main(argv=None):
     cfg = load_config()
     setup_logging(cfg)
     app = create_app(summaries_db=args.summaries_db, emails_db=args.emails_db, config=cfg)
-    if exposed:
+    if app.config['AUTH_USER']:
+        logger.info("HTTP Basic auth enabled for user %r", app.config['AUTH_USER'])
+    if exposed and not app.config['AUTH_USER']:
         logger.warning("Listening beyond localhost (%s) -- no authentication; anyone who can reach "
                        "port %d can read emails and spend API credit via Ask.", args.host, args.port)
         logger.info("Newsman web UI → http://%s:%d", '127.0.0.1' if args.host in ('0.0.0.0', '::', '0', '::0') else args.host, args.port)
