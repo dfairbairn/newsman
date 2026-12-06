@@ -112,6 +112,22 @@ stories), Batch API. 34 of them were judged blind by 3 judge agents each.
   repeatedly, or where errors matter most, go to Sonnet: China Watching/The China Week,
   Technology Misc./Unsupervised-Learning and Risky-Biz.
 
+### Backlog run, 2026-12-05 (with the decision above)
+
+All 3,636 emails, batched end to end: count, then extract, then escalate. It took 53 minutes and
+cost about $13.30 (upper bound). Haiku extracted 3,446 emails and Sonnet the 190 in the routed
+newsletters; 170 of Haiku's emails (4.9%) failed review and were re-done by Sonnet. 56 obvious
+promotions (quizzes, sponsored messages, house newsletter and course plugs) were then removed; the
+pipeline now drops these at store time (`review.is_promo`).
+
+Audit by 3 judge agents of 30 emails (317 stories, 2 per newsletter, one judge per email):
+- 5.0% of stories had a faithfulness slip: misreadings, reversed figures, outside knowledge.
+- 1.6% were promotions; most were Pointer "Promoted by" articles, which look like normal articles.
+- 8.8% had a tag problem, mostly made-up generic cyber facets ("enterprise IT systems") on
+  headline-only items.
+- 317 stories for 334 real items: 13 short podcast or column pointers were missed and 5 stories
+  wrongly merged.
+
 ## D. Agentic query (Ask AI), later
 
 A gold set of ~20 questions with known answers (counts, lists, "when did X happen"), scored for

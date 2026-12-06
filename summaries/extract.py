@@ -26,7 +26,7 @@ import anthropic
 from storage.database import ensure_db
 from summaries.db import ensure_summary_db
 from summaries.models import Category, NewsletterExtraction, Region, Topic
-from summaries.review import review_email
+from summaries.review import is_promo, review_email
 from query_account import load_config
 
 logger = logging.getLogger('newsletter.summarize')
@@ -423,6 +423,13 @@ def _ingest_response(db, row, msg, model: str, count: int = 0, is_list: bool = F
         db.record_email(row['message_id'], row['label'], 0, status=status, model=model)
         return None, escalate, [status]
 
+    # Drop stories that plainly are promotions (sponsored messages, house newsletter/course
+    # plugs, quizzes): both models occasionally keep them, so escalating wouldn't help.
+    kept = [st for st in ext.stories if not is_promo(st)]
+    if len(kept) < len(ext.stories):
+        logger.info("  [%s] %s -> dropped %d promotional story(ies)", row['label'],
+                    (row['subject'] or '')[:50], len(ext.stories) - len(kept))
+        ext = NewsletterExtraction(stories=kept)
     reasons = review_email(row['body'], ext.stories, count, is_list) if reviewing else []
     if escalated:
         review_status = 'escalated'

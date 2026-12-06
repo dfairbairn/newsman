@@ -285,11 +285,14 @@ def cmd_sample(args):
     for i, (mid, lbl, n) in enumerate(sorted(picked, key=lambda k: k[1]), 1):
         e = edb.execute("SELECT subject, sender, timestamp, body FROM emails "
                         "WHERE message_id=? AND label=?", (mid, lbl)).fetchone()
-        stories = [dict(zip(("id", "title", "summary", "category", "urls"), r))
-                   for r in sdb.execute("SELECT id, title, summary, category, urls FROM stories "
+        cols = ("id", "title", "summary", "category", "urls", "regions", "topics", "devices",
+                "attack_methods")
+        stories = [dict(zip(cols, r))
+                   for r in sdb.execute(f"SELECT {', '.join(cols)} FROM stories "
                                         "WHERE message_id=? AND label=? ORDER BY id", (mid, lbl))]
         for s in stories:
-            s["urls"] = json.loads(s["urls"] or "[]")
+            for k in ("urls", "regions", "topics", "devices", "attack_methods"):
+                s[k] = json.loads(s[k] or "[]")
             s["keywords"] = [k for (k,) in sdb.execute(
                 "SELECT keyword FROM story_keywords WHERE story_id=?", (s["id"],))]
         pid = f"E{i:02d}"
@@ -298,8 +301,13 @@ def cmd_sample(args):
                     f"- extracted stories: {len(stories)}\n\n## SOURCE (stored clean text)\n\n"
                     f"<source>\n{e[3]}\n</source>\n\n## EXTRACTED STORIES\n\n")
             for s in stories:
-                f.write(f"### S{s['id']}: {s['title']}\n- category: {s['category']}\n"
-                        f"- keywords: {', '.join(s['keywords'])}\n- urls: {', '.join(s['urls'])}\n\n"
+                f.write(f"### S{s['id']}: {s['title']}\n- category: {s['category']}\n")
+                if s["regions"] or s["topics"]:
+                    f.write(f"- regions: {', '.join(s['regions'])} | topics: {', '.join(s['topics'])}\n")
+                if s["devices"] or s["attack_methods"]:
+                    f.write(f"- devices: {', '.join(s['devices'])} | attack methods: "
+                            f"{', '.join(s['attack_methods'])}\n")
+                f.write(f"- keywords: {', '.join(s['keywords'])}\n- urls: {', '.join(s['urls'])}\n\n"
                         f"{s['summary']}\n\n")
         manifest.append({"packet": pid, "message_id": mid, "label": lbl,
                          "story_ids": [s["id"] for s in stories]})

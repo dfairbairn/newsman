@@ -19,6 +19,8 @@ the version lives in `version.py`.
   before polling, so `summarize.py collect` stores the results after a crash or
   `extract --no-wait`; emails in an uncollected batch aren't resubmitted. Large runs are split
   into batches of at most 10,000 requests. `--batch-count` batches the story counter as well.
+- Stories that plainly are promotions (sponsored messages, house newsletter/course plugs,
+  quizzes, "(sponsored)" items) are dropped at store time.
 - Prompt caching on the counter and extractor system prompts.
 - The end-of-run usage log shows cache reads/writes and an estimated cost; `summarize.py stats`
   shows which model produced each newsletter's stories and how many failed review.
