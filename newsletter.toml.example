@@ -12,6 +12,13 @@ api_key = "sk-ant-..."
 extract_model = "claude-sonnet-5-5"   # story extraction (cheaper than Opus)
 count_model = "claude-haiku-5-5"      # cheap pre-pass: counts stories per email
 query_model = "claude-opus-4-8"       # natural-language querying
+# Cheap-model-first extraction (see docs/QUALITY_EVAL_PLAN.md, "Pairwise model comparison"):
+# extract with Haiku, check every result for free (summaries/review.py) and re-do the emails
+# that fail with escalate_model. --review / --no-review and --model override these per run.
+# review = true
+# escalate_model = "claude-sonnet-5-5"
+# [llm.routes]                        # per-newsletter model; a label also covers its sub-labels
+# "Risky-Biz" = "claude-sonnet-5-5"
 
 # OAuth backend (Gmail API). Pair with a token.json from util_create_token.py.
 [oauth]

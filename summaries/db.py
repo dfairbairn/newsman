@@ -65,6 +65,31 @@ CREATE TABLE IF NOT EXISTS quarantine (
 );
 """
 
+# Message Batches submitted but not yet collected, so a run that dies after submitting can
+# still collect (and pay for) its results later: `summarize.py collect`.
+CREATE_BATCHES = """
+CREATE TABLE IF NOT EXISTS batches (
+    batch_id     TEXT PRIMARY KEY,
+    stage        TEXT NOT NULL,      -- count | extract | escalate
+    n_requests   INTEGER,
+    created_ts   INTEGER,
+    collected_ts INTEGER            -- NULL until its results are stored
+);
+"""
+
+CREATE_BATCH_ITEMS = """
+CREATE TABLE IF NOT EXISTS batch_items (
+    batch_id   TEXT NOT NULL,
+    custom_id  TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    label      TEXT NOT NULL,
+    model      TEXT,
+    count      INTEGER,
+    is_list    INTEGER,
+    PRIMARY KEY (batch_id, custom_id)
+);
+"""
+
 CREATE_FTS = """
 CREATE VIRTUAL TABLE IF NOT EXISTS stories_fts
     USING fts5(title, summary, keywords, story_id UNINDEXED);
@@ -77,6 +102,14 @@ _ADDED_COLUMNS = {
     'devices': "TEXT DEFAULT '[]'",
     'attack_methods': "TEXT DEFAULT '[]'",
     'prompt_version': "TEXT DEFAULT ''",
+    # Review loop: '' (no review), ok, flagged (failed checks, kept), escalated (re-extracted).
+    'review_status': "TEXT DEFAULT ''",
+}
+# Columns added to the summarized_emails ledger: which model produced the stored stories and
+# the review reasons (JSON list), so escalation rates can be reported per newsletter.
+_ADDED_LEDGER_COLUMNS = {
+    'model': "TEXT DEFAULT ''",
+    'review': "TEXT DEFAULT ''",
 }
 _JSON_LIST_COLUMNS = ('urls', 'regions', 'topics', 'devices', 'attack_methods')
 
@@ -100,10 +133,14 @@ class SummaryDB:
         self.conn.execute(CREATE_LEDGER)
         self.conn.execute(CREATE_QUARANTINE)
         self.conn.execute(CREATE_FTS)
-        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(stories)")}
-        for col, decl in _ADDED_COLUMNS.items():
-            if col not in cols:
-                self.conn.execute(f"ALTER TABLE stories ADD COLUMN {col} {decl}")
+        self.conn.execute(CREATE_BATCHES)
+        self.conn.execute(CREATE_BATCH_ITEMS)
+        for table, added in (('stories', _ADDED_COLUMNS),
+                             ('summarized_emails', _ADDED_LEDGER_COLUMNS)):
+            cols = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for col, decl in added.items():
+                if col not in cols:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
         for stmt in INDEXES:
             self.conn.execute(stmt)
         self.conn.commit()
@@ -111,7 +148,8 @@ class SummaryDB:
     # ---- writes -------------------------------------------------------------
     def add_story(self, story: Story, *, message_id: str, label: str, sender: str = '',
                   email_subject: str = '', published_ts: int = 0,
-                  injection_flags: str = '', model: str = '', prompt_version: str = '') -> int:
+                  injection_flags: str = '', model: str = '', prompt_version: str = '',
+                  review_status: str = '', commit: bool = True) -> int:
         """Insert one story plus its tags and FTS row. Returns the story id. Tags are the
         model's keywords plus the cyber facets (devices, attack methods), so a tag search
         finds e.g. 'VPN appliances'; region and topic words go into the full-text index, so a
@@ -119,12 +157,13 @@ class SummaryDB:
         cur = self.conn.execute(
             "INSERT INTO stories (message_id, label, sender, email_subject, published_ts, "
             "title, summary, category, urls, injection_flags, model, extracted_ts, "
-            "regions, topics, devices, attack_methods, prompt_version) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "regions, topics, devices, attack_methods, prompt_version, review_status) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (message_id, label, sender, email_subject, published_ts, story.title,
              story.summary, story.category, json.dumps(story.urls), injection_flags,
              model, int(time.time()), json.dumps(story.regions), json.dumps(story.topics),
-             json.dumps(story.devices), json.dumps(story.attack_methods), prompt_version),
+             json.dumps(story.devices), json.dumps(story.attack_methods), prompt_version,
+             review_status),
         )
         story_id = cur.lastrowid
         tags = story.all_tags()
@@ -139,17 +178,82 @@ class SummaryDB:
              ' '.join([*tags, *(r.replace('-', ' ') for r in story.regions if r != 'global'),
                        *story.topics]), story_id),
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         return story_id
 
-    def record_email(self, message_id: str, label: str, n_stories: int, status: str = 'ok'):
+    def delete_email_stories(self, message_id: str, label: str, commit: bool = True) -> int:
+        """Remove an email's stories (with their tags and FTS rows), e.g. before storing
+        the escalation model's re-extraction in their place. Returns how many were removed."""
+        ids = [r[0] for r in self.conn.execute(
+            "SELECT id FROM stories WHERE message_id = ? AND label = ?", (message_id, label))]
+        for sid in ids:
+            self.conn.execute("DELETE FROM story_keywords WHERE story_id = ?", (sid,))
+            self.conn.execute("DELETE FROM stories_fts WHERE story_id = ?", (sid,))
+            self.conn.execute("DELETE FROM stories WHERE id = ?", (sid,))
+        if commit:
+            self.conn.commit()
+        return len(ids)
+
+    def record_email(self, message_id: str, label: str, n_stories: int, status: str = 'ok',
+                     model: str = '', review: str = ''):
         """Mark an (email, label) as processed in the idempotency ledger."""
         self.conn.execute(
             "INSERT OR REPLACE INTO summarized_emails "
-            "(message_id, label, n_stories, status, extracted_ts) VALUES (?, ?, ?, ?, ?)",
-            (message_id, label, n_stories, status, int(time.time())),
+            "(message_id, label, n_stories, status, extracted_ts, model, review) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (message_id, label, n_stories, status, int(time.time()), model, review),
         )
         self.conn.commit()
+
+    # ---- Message Batches bookkeeping ----------------------------------------
+    def record_batch(self, batch_id: str, stage: str, items: list[dict]):
+        """Remember a submitted batch and what each custom_id stands for."""
+        self.conn.execute(
+            "INSERT OR REPLACE INTO batches (batch_id, stage, n_requests, created_ts) "
+            "VALUES (?, ?, ?, ?)", (batch_id, stage, len(items), int(time.time())))
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO batch_items "
+            "(batch_id, custom_id, message_id, label, model, count, is_list) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [(batch_id, it['custom_id'], it['message_id'], it['label'], it.get('model', ''),
+              it.get('count'), int(bool(it.get('is_list')))) for it in items])
+        self.conn.commit()
+
+    def open_batches(self) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM batches WHERE collected_ts IS NULL ORDER BY created_ts, batch_id")]
+
+    def batch_items(self, batch_id: str) -> dict:
+        """{custom_id: item dict} for one batch."""
+        return {r['custom_id']: dict(r) for r in self.conn.execute(
+            "SELECT * FROM batch_items WHERE batch_id = ?", (batch_id,))}
+
+    def mark_batch_collected(self, batch_id: str):
+        self.conn.execute("UPDATE batches SET collected_ts = ? WHERE batch_id = ?",
+                          (int(time.time()), batch_id))
+        self.conn.commit()
+
+    def pending_batch_keys(self) -> set:
+        """(message_id, label) of emails inside batches not yet collected: a new run must not
+        submit them again."""
+        return {(r[0], r[1]) for r in self.conn.execute(
+            "SELECT i.message_id, i.label FROM batch_items i JOIN batches b "
+            "ON b.batch_id = i.batch_id WHERE b.collected_ts IS NULL")}
+
+    def review_summary(self) -> dict:
+        """{label: {model: emails}} plus per-label review outcome counts from the ledger."""
+        out: dict = {}
+        for label, model, review, n in self.conn.execute(
+                "SELECT label, COALESCE(model, ''), COALESCE(review, ''), COUNT(*) "
+                "FROM summarized_emails WHERE COALESCE(status, 'ok') = 'ok' "
+                "GROUP BY 1, 2, 3"):
+            d = out.setdefault(label, {'emails': 0, 'models': {}, 'flagged': 0})
+            d['emails'] += n
+            d['models'][model or '?'] = d['models'].get(model or '?', 0) + n
+            if review and review != '[]':
+                d['flagged'] += n
+        return out
 
     def quarantine_email(self, message_id: str, label: str, subject: str = '', sender: str = '',
                          published_ts: int = 0, injection_flags: str = ''):

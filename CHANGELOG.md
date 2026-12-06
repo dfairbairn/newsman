@@ -3,6 +3,28 @@
 All notable changes to newsman. Versions follow [Semantic Versioning](https://semver.org/);
 the version lives in `version.py`.
 
+## [Unreleased]
+
+### Added
+- **Cheap-model-first extraction with a review loop.** `summaries/review.py` checks every
+  extraction for free (story count vs. the counter's estimate, missing region/topic tags, cyber
+  stories without device/attack facets, duplicate titles, promotional wording, URLs that aren't in
+  the email, and stories that can't be matched to any paragraph of it). With review on
+  (`[llm].review` or `--review`), emails that fail are re-extracted by `[llm].escalate_model`
+  (default Sonnet 5.5) and its stories replace the first ones; `stories.review_status` records
+  `ok` / `flagged` / `escalated` and the ledger records the model and the reasons.
+- **Per-newsletter model routing:** `[llm.routes]` maps a label (and its sub-labels) to a model;
+  `summarize.py extract --model M` overrides everything for one run.
+- **Resumable Batch API runs.** Batches are recorded in summaries.db (`batches`, `batch_items`)
+  before polling, so `summarize.py collect` stores the results after a crash or
+  `extract --no-wait`; emails in an uncollected batch aren't resubmitted. Large runs are split
+  into batches of at most 10,000 requests. `--batch-count` batches the story counter as well.
+- Prompt caching on the counter and extractor system prompts.
+- The end-of-run usage log shows cache reads/writes and an estimated cost; `summarize.py stats`
+  shows which model produced each newsletter's stories and how many failed review.
+- `tools/eval_quality.py pair` / `pair-aggregate`: blind pairwise packets that compare two
+  extractions of the same emails (e.g. Haiku vs Sonnet) and per-newsletter win/tie/loss.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added

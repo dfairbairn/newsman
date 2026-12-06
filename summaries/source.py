@@ -24,6 +24,7 @@ how why per via its it's let get got make made like news week year years day day
 MAX_PASSAGE_CHARS = 6000      # cap on returned text, so a huge email can't flood the UI
 NEIGHBOUR_REACH = 2           # blocks a story may grow away from what it already has
 GROW_RATIO = 0.35             # a grown block must score >= this share of the story's best
+MATCH_FLOOR = 0.08            # a story whose best block scores below this is 'unmatched'
 
 
 def _tokens(text: str) -> list[str]:
@@ -96,7 +97,7 @@ def find_source(story: dict, siblings: list[dict], body: str) -> dict:
     mine = m[me]
     best_i = max(range(len(blocks)), key=lambda i: mine[i])
     best = mine[best_i]
-    if best < 0.08:
+    if best < MATCH_FLOOR:
         return {'mode': 'unmatched', 'passages': [], 'blocks': [], 'match': round(best, 3)}
     owner = [max(range(len(sibs)), key=lambda s: m[s][i]) for i in range(len(blocks))]
     chosen = {best_i}
@@ -126,3 +127,12 @@ def find_source(story: dict, siblings: list[dict], body: str) -> dict:
     if cur:
         passages.append('\n\n'.join(cur))
     return {'mode': 'excerpt', 'passages': passages, 'blocks': idx, 'match': round(min(best, 1.0), 3)}
+
+
+def unmatched_stories(stories: list[dict], body: str) -> list[int]:
+    """Indexes of stories with no block scoring at least MATCH_FLOOR, i.e. the ones
+    find_source would call 'unmatched'. Scores the email once, for the review checks."""
+    blocks = split_blocks(body)
+    if not blocks:
+        return list(range(len(stories)))
+    return [i for i, row in enumerate(_score_matrix(stories, blocks)) if max(row) < MATCH_FLOOR]

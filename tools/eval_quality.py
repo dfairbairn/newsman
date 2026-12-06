@@ -3,6 +3,8 @@
     python tools/eval_quality.py metrics   [--out eval/DATE]          # deterministic A/B/C checks
     python tools/eval_quality.py sample    [--per-label 2 --max-emails 8 --seed 7]
     python tools/eval_quality.py aggregate [--out eval/DATE]          # merge judge JSONs + agreement
+    python tools/eval_quality.py pair --a A.db --b B.db [-n 60]       # blind pairwise packets (two
+    python tools/eval_quality.py pair-aggregate [--out eval/DATE]     #   extractions of the same emails)
 
 Reads storage/emails.db, storage/summaries.db (or $NEWSMAN_*_DB) and raw .eml files under
 storage/raw_eml. Read-only: never writes to the databases. No network / API calls.
@@ -377,9 +379,144 @@ def cmd_aggregate(args):
     print(json.dumps(out, indent=2))
 
 
+# ---- blind pairwise comparison (e.g. Haiku vs Sonnet extraction) --------------------------
+PAIR_SCORES = ("coverage", "faithfulness", "tags", "promo_exclusion", "splitting")
+
+
+def _pair_stories(db, mid, lbl):
+    out = []
+    for r in db.execute("SELECT title, summary, category, urls, regions, topics, devices, "
+                        "attack_methods, id FROM stories WHERE message_id=? AND label=? ORDER BY id",
+                        (mid, lbl)):
+        d = dict(zip(("title", "summary", "category", "urls", "regions", "topics", "devices",
+                      "attack_methods"), r[:8]))
+        for k in ("urls", "regions", "topics", "devices", "attack_methods"):
+            d[k] = json.loads(d[k] or "[]")
+        d["keywords"] = [k for (k,) in db.execute(
+            "SELECT keyword FROM story_keywords WHERE story_id=?", (r[8],))]
+        out.append(d)
+    return out
+
+
+def _write_side(f, name, stories):
+    f.write(f"## VERSION {name} ({len(stories)} stories)\n\n")
+    for i, s in enumerate(stories, 1):
+        f.write(f"### {name}{i}: {s['title']}\n- category: {s['category']}\n"
+                f"- regions: {', '.join(s['regions'])} | topics: {', '.join(s['topics'])}\n")
+        if s["devices"] or s["attack_methods"]:
+            f.write(f"- devices: {', '.join(s['devices'])} | attack methods: "
+                    f"{', '.join(s['attack_methods'])}\n")
+        f.write(f"- keywords: {', '.join(s['keywords'])}\n- urls: {', '.join(s['urls'])}\n\n"
+                f"{s['summary']}\n\n")
+
+
+def cmd_pair(args):
+    """Packets showing the same email extracted twice (DB A and DB B) as VERSION X / Y in a
+    random order per packet. The X/Y -> A/B key goes to pair_key.json OUTSIDE the packet
+    folder; judges must not read it."""
+    if not (args.a and args.b):
+        raise SystemExit("pair needs --a and --b (two summaries DBs)")
+    edb, a, b = ro(args.emails_db), ro(args.a), ro(args.b)
+    rng = random.Random(args.seed)
+    ok = "SELECT message_id, label FROM summarized_emails WHERE COALESCE(status,'ok')='ok'"
+    both = sorted(set(a.execute(ok).fetchall()) & set(b.execute(ok).fetchall()))
+    by_label = collections.defaultdict(list)
+    for k in both:
+        by_label[k[1]].append(k)
+    picked = []
+    for lbl in sorted(by_label):
+        rng.shuffle(by_label[lbl])
+        picked += by_label[lbl][:args.per_label]
+    rng.shuffle(picked)
+    picked = sorted(picked[:args.n], key=lambda k: k[1])
+    d = os.path.join(args.out, "pair")
+    os.makedirs(d, exist_ok=True)
+    key = []
+    for i, (mid, lbl) in enumerate(picked, 1):
+        e = edb.execute("SELECT subject, body FROM emails WHERE message_id=? AND label=?",
+                        (mid, lbl)).fetchone()
+        if e is None:
+            continue
+        sides = {"A": _pair_stories(a, mid, lbl), "B": _pair_stories(b, mid, lbl)}
+        x_is = rng.choice("AB")
+        y_is = "B" if x_is == "A" else "A"
+        pid = f"P{i:02d}"
+        with open(os.path.join(d, f"{pid}.md"), "w", encoding="utf-8") as f:
+            f.write(f"# Packet {pid}\n\n- label: {lbl}\n- subject: {e[0]}\n\n"
+                    f"## SOURCE (stored clean text)\n\n<source>\n{e[1]}\n</source>\n\n")
+            _write_side(f, "X", sides[x_is])
+            _write_side(f, "Y", sides[y_is])
+        key.append({"packet": pid, "message_id": mid, "label": lbl, "X": x_is, "Y": y_is,
+                    "n_A": len(sides["A"]), "n_B": len(sides["B"])})
+    with open(os.path.join(args.out, "pair_key.json"), "w", encoding="utf-8") as f:
+        json.dump({"A": os.path.basename(args.a), "B": os.path.basename(args.b), "packets": key},
+                  f, indent=2)
+    print(f"wrote {len(key)} pair packet(s) to {d} (key: {args.out}/pair_key.json)")
+
+
+def cmd_pair_aggregate(args):
+    """Judgements: <out>/pair_judgements/<judge>.json =
+    {"packets": [{"packet": "P01", "winner": "X"|"Y"|"tie",
+                  "scores": {"X": {score: 1-5}, "Y": {...}}, "notes": "..."}]}"""
+    with open(os.path.join(args.out, "pair_key.json"), encoding="utf-8") as f:
+        key = json.load(f)
+    kp = {p["packet"]: p for p in key["packets"]}
+    jdir = os.path.join(args.out, "pair_judgements")
+    judges = {}
+    for p in sorted(glob.glob(os.path.join(jdir, "*.json"))):
+        with open(p, encoding="utf-8") as f:
+            judges[os.path.splitext(os.path.basename(p))[0]] = json.load(f)
+    if not judges:
+        raise SystemExit(f"no judgements in {jdir}")
+    votes = collections.defaultdict(list)                     # packet -> ['A'|'B'|'tie']
+    scores = {s: {"A": [], "B": []} for s in PAIR_SCORES}
+    label_scores = collections.defaultdict(lambda: {s: {"A": [], "B": []} for s in PAIR_SCORES})
+    for j in judges.values():
+        for p in j.get("packets", []):
+            k = kp.get(p.get("packet"))
+            if not k:
+                continue
+            w = p.get("winner")
+            votes[k["packet"]].append(k[w] if w in ("X", "Y") else "tie")
+            for side in ("X", "Y"):
+                for s, v in (p.get("scores", {}).get(side) or {}).items():
+                    if s in scores and isinstance(v, (int, float)):
+                        scores[s][k[side]].append(v)
+                        label_scores[k["label"]][s][k[side]].append(v)
+    per_label = collections.defaultdict(lambda: {"A": 0, "B": 0, "tie": 0})
+    split = 0
+    for pid, vs in votes.items():
+        c = collections.Counter(vs)
+        top, n = c.most_common(1)[0]
+        if n * 2 <= len(vs):
+            top = "tie"
+        if len(c) > 1:
+            split += 1
+        per_label[kp[pid]["label"]][top] += 1
+    mean = lambda xs: round(statistics.mean(xs), 2) if xs else None  # noqa: E731
+    out = {
+        "A": key["A"], "B": key["B"], "judges": list(judges), "packets": len(votes),
+        "packets_with_split_votes": split,
+        "majority_winner_by_label": dict(per_label),
+        "majority_winner_total": {w: sum(d[w] for d in per_label.values()) for w in ("A", "B", "tie")},
+        "mean_scores": {s: {side: mean(v[side]) for side in "AB"} for s, v in scores.items()},
+        "mean_scores_by_label": {lbl: {s: {side: mean(v[side]) for side in "AB"}
+                                       for s, v in d.items()} for lbl, d in label_scores.items()},
+        "story_counts": {p["packet"]: {"A": p["n_A"], "B": p["n_B"]} for p in key["packets"]},
+    }
+    path = os.path.join(args.out, "pair_aggregate.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=2)
+    print(json.dumps({k: out[k] for k in ("A", "B", "packets", "majority_winner_total",
+                                         "mean_scores")}, indent=2))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["metrics", "sample", "aggregate"])
+    p.add_argument("command", choices=["metrics", "sample", "aggregate", "pair", "pair-aggregate"])
+    p.add_argument("--a", help="pair: first summaries DB (e.g. the Haiku run)")
+    p.add_argument("--b", help="pair: second summaries DB (e.g. the Sonnet run)")
+    p.add_argument("-n", type=int, default=60, help="pair: max packets")
     p.add_argument("--out", default=os.path.join("eval", datetime.date.today().isoformat()))
     p.add_argument("--emails-db", default=EMAILS_DB)
     p.add_argument("--summaries-db", default=SUMMARIES_DB)
@@ -390,7 +527,8 @@ def main(argv=None):
     p.add_argument("--terms", nargs="*", default=[
         "ransomware", "Volt Typhoon", "DeepSeek", "CISA", "Salt Typhoon", "Taiwan", "npm", "zero-day"])
     args = p.parse_args(argv)
-    {"metrics": cmd_metrics, "sample": cmd_sample, "aggregate": cmd_aggregate}[args.command](args)
+    {"metrics": cmd_metrics, "sample": cmd_sample, "aggregate": cmd_aggregate,
+     "pair": cmd_pair, "pair-aggregate": cmd_pair_aggregate}[args.command](args)
 
 
 if __name__ == "__main__":
